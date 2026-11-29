@@ -1,5 +1,5 @@
 import express from 'express';
-import { corsMiddleware } from './middleware/cors.js';
+import { corsMiddleware, exposeCorsOnEarlyAnswers } from './middleware/cors.js';
 import { errorHandler } from './middleware/error-handler.js';
 import { rpcJsonBody, rpcRateLimitLargeBody } from './middleware/rpc-body.js';
 import { rpcRateLimitGeneral } from './middleware/rpc-security.js';
@@ -11,6 +11,9 @@ const app = express();
 // Middleware
 // Admit RPC traffic before parsing JSON so malformed and oversized bodies
 // consume the same per-IP quota as valid and application-rejected requests.
+// Set CORS headers for allowed origins first, so the answers below that are
+// produced before corsMiddleware (429, 413, 400) stay readable by the page.
+app.use('/api/qrl-rpc/:network', exposeCorsOnEarlyAnswers);
 app.use('/api/qrl-rpc/:network', rpcRateLimitGeneral);
 // POST on the exact RPC route parses its own body (50 KB, with a larger limit
 // for qrl_sendRawTransaction, qrl_call and qrl_estimateGas) behind a strict
