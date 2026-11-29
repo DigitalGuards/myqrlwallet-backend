@@ -45,10 +45,12 @@ const EXPOSED_RATE_LIMIT_HEADERS = [
  * left untouched (corsMiddleware still refuses the latter later).
  */
 export const exposeCorsOnEarlyAnswers = (req: Request, res: Response, next: NextFunction): void => {
+  // Every answer on the route depends on the Origin header, so a cache must
+  // key on it whether or not this request is allowed.
+  res.vary('Origin');
   const origin = req.headers.origin;
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.vary('Origin');
     res.setHeader('Access-Control-Expose-Headers', EXPOSED_RATE_LIMIT_HEADERS.join(', '));
   }
   next();

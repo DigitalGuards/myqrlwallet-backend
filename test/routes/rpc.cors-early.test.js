@@ -22,7 +22,14 @@ describe('RPC early answers and CORS', () => {
   let stub;
   let saved;
   let ipCounter = 0;
-  const nextIp = () => `203.0.113.${(ipCounter += 1)}`;
+  // Invariant: this file owns the 203.0.113.x documentation range in its
+  // process and every case uses a fresh address, so rate-limit buckets never
+  // carry over between cases.
+  const nextIp = () => {
+    ipCounter += 1;
+    if (ipCounter > 254) throw new Error('test address range exhausted');
+    return `203.0.113.${ipCounter}`;
+  };
 
   const post = (body, { ip = nextIp(), origin } = {}) => {
     const req = request
@@ -49,7 +56,15 @@ describe('RPC early answers and CORS', () => {
     expect(res.headers['access-control-expose-headers']).to.include('Retry-After');
     expect(res.headers['access-control-expose-headers']).to.include('RateLimit-Reset');
   };
+  const expectVaryOrigin = (res) => {
+    expect(
+      res.headers.vary.split(/,\s*/).filter((v) => v.toLowerCase() === 'origin')
+    ).to.have.length(1);
+  };
+  const countRaw = (res, name) =>
+    res.res.rawHeaders.filter((v, i) => i % 2 === 0 && v.toLowerCase() === name).length;
   const expectNoCors = (res) => {
+    expectVaryOrigin(res);
     for (const name of Object.keys(res.headers)) {
       expect(name, name).to.not.match(/^access-control-/);
     }
@@ -130,6 +145,35 @@ describe('RPC early answers and CORS', () => {
     expectNoCors(big);
   });
 
+  for (const [label, origin, reflected] of [
+    ['an extension origin', 'chrome-extension://abc', 'chrome-extension://abc'],
+    ['the desktop origin in another letter case', 'APP://WALLET', 'APP://WALLET'],
+    ['an empty Origin header', '', undefined],
+  ]) {
+    it(`a 429 for ${label} reflects ${reflected ?? 'nothing'}`, async () => {
+      CONFIG.RPC_RATE_LIMIT_PER_MINUTE = 1;
+      const ip = nextIp();
+      const send = () =>
+        request
+          .execute(app)
+          .post(PATH)
+          .set('X-Forwarded-For', ip)
+          .set('Origin', origin)
+          .set('Content-Type', 'application/json')
+          .send(JSON.stringify(blockNumber));
+      expect(await send()).to.have.status(200);
+      const res = await send();
+      expect(res).to.have.status(429);
+      expect(res.headers['access-control-allow-origin']).to.equal(reflected);
+      expectVaryOrigin(res);
+      if (reflected === undefined) {
+        expect(res.headers['access-control-expose-headers']).to.equal(undefined);
+      } else {
+        expect(res.headers['access-control-expose-headers']).to.include('Retry-After');
+      }
+    });
+  }
+
   it('a request without Origin gets no CORS header', async () => {
     CONFIG.RPC_RATE_LIMIT_PER_MINUTE = 1;
     const ip = nextIp();
@@ -145,7 +189,8 @@ describe('RPC early answers and CORS', () => {
     const res = await post(blockNumber, { origin: ALLOWED });
     expect(res).to.have.status(200);
     expect(res.headers['access-control-allow-origin']).to.equal(ALLOWED);
-    expect(res.headers['access-control-allow-origin']).to.not.include(',');
+    expect(countRaw(res, 'access-control-allow-origin')).to.equal(1);
+    expect(countRaw(res, 'access-control-expose-headers')).to.equal(1);
     expectCors(res);
   });
 
