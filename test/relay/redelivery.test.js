@@ -1242,6 +1242,17 @@ describe('Relay redelivery', function () {
         const hole = blackhole(relay, wallet);
         await sendMessage(dappX, 'sw-x', 'lost in x'); // in flight to the old channel's reservation
         hole.restore();
+        // The old frame stays in flight: the first drain after the switch (the one
+        // the join acknowledgement causes) never reaches the relay's listener.
+        let swallowed = false;
+        const emit = hole.transport.emit;
+        hole.transport.emit = function (event, ...args) {
+          if (event === 'drain' && !swallowed) {
+            swallowed = true;
+            return false;
+          }
+          return emit.call(this, event, ...args);
+        };
 
         const ack = await joinChannel(wallet, 'sw-y', 'wallet', wireClaim);
         const epoch = ack.redelivery.epoch;

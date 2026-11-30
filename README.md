@@ -176,22 +176,38 @@ value.
 
 A `delivery_ack` counts only from the socket holding the receiving role, with
 redelivery negotiated, for the current epoch, and for a number the relay has
-handed out and not yet confirmed. Anything else is ignored. Confirmations use
-their own rate bucket of 300 per minute per address.
+handed out and not yet confirmed. Anything else is ignored. A confirmation
+releases handed entries only; a pending entry at or below `through` stays.
+Confirmations use their own rate bucket of 300 per minute per address. With the
+switch off the event is ignored without any reply, as on a relay that has no
+such handler.
+
+A join whose `redelivery` claim carries the channel's own epoch and a `last`
+above the highest number the relay has issued for that direction is treated as
+invalid, so that join is a legacy join. An honest receiver is never ahead within
+one epoch, and it becomes capable again at its next join.
 
 Bounds: at most 50 retained messages per direction, kept for at most 5 minutes
 from acceptance. Retained messages count once in the existing per-channel,
-per-address and global byte budgets. The frame currently in flight to a receiver
-counts as in flight and is never released. Before a sender is refused for a byte
-budget, the relay releases the other handed messages (oldest first) within the
-scope of the budget that is short. A sender is refused only where the relay
-refused before.
-If a hand-off to a capable receiver fails, the message stays pending and the
-sender's acknowledgement is `{ success: true, buffered: true }`. Closing a
-channel releases all of its retained messages. New Prometheus metrics:
-`relay_handed_entries`, `relay_handed_bytes`, `relay_redelivered_entries_total`,
-`relay_delivery_acks_total`, `relay_evicted_entries_total` and
-`relay_redelivery_joins_total`.
+per-address and global byte budgets. Before a sender is refused for a byte
+budget the relay makes room in this order: handed messages (oldest first,
+within the scope of the budget that is short), then, when the channel holds 50
+or more messages in total, its overall oldest message, whose bytes count as
+freed. The frame currently in flight to a receiver is exempt from the release
+for byte budgets only; the count limit and the 5 minute expiry can still drop
+it. A sender is refused only where the relay refused before, with the same
+texts. If a hand-off to a capable receiver fails, the message stays pending and
+the sender's acknowledgement is `{ success: true, buffered: true }`. Closing a
+channel releases all of its retained messages. A failed room leave after a
+channel switch disconnects the socket.
+
+Stats keep their meaning: `totalBufferedMessages`, `totalBufferedBytes` and the
+buffered-bytes gauge count pending messages only. Handed messages and bytes are
+reported in `totalHandedEntries`, `totalHandedBytes` and the handed gauges. New
+Prometheus metrics: `relay_handed_entries`, `relay_handed_bytes`,
+`relay_redelivered_entries_total`, `relay_delivery_acks_total`,
+`relay_evicted_entries_total`, `relay_redelivery_joins_total` and
+`relay_room_leave_failures_total`.
 
 ### Transaction History Example
 
