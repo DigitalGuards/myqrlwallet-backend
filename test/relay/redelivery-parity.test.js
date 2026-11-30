@@ -107,7 +107,9 @@ describe('Relay parity with no redelivery', () => {
     } finally {
       wallet.disconnect();
       destroy();
-      httpServer.close();
+      await new Promise((resolve) => {
+        io.close(() => resolve());
+      });
     }
   });
 });

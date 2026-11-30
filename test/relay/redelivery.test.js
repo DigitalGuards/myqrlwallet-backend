@@ -1406,6 +1406,7 @@ describe('Relay redelivery', function () {
         expect(wallet.connected).to.equal(true);
       } finally {
         await disconnect(dapp);
+        await disconnect(wallet);
         relay.cleanup();
       }
     });
