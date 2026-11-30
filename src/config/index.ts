@@ -259,6 +259,8 @@ export interface AppConfig {
   RELAY_MAX_BUFFERED_BYTES_GLOBAL: number;
   RELAY_PING_INTERVAL_MS: number;
   RELAY_PING_TIMEOUT_MS: number;
+  /** Relay redelivery with receiver acknowledgement. Off unless set to the string `true`. */
+  RELAY_REDELIVERY_ENABLED: boolean;
   TRUSTED_PROXY_CIDRS: string[];
   ALLOWED_ORIGINS: string[];
   RPC_ENDPOINTS: Record<NetworkName, string[]>;
@@ -352,6 +354,7 @@ export const CONFIG: AppConfig = {
   ),
   RELAY_PING_INTERVAL_MS: parsePositiveInt(process.env.RELAY_PING_INTERVAL_MS, 25000),
   RELAY_PING_TIMEOUT_MS: parsePositiveInt(process.env.RELAY_PING_TIMEOUT_MS, 20000),
+  RELAY_REDELIVERY_ENABLED: process.env.RELAY_REDELIVERY_ENABLED === 'true',
 
   // Forwarding headers are ignored unless the direct peer matches one of
   // these ranges. Production nginx runs on loopback; Cloudflare/other proxy

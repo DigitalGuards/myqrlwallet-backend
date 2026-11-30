@@ -7,11 +7,12 @@
  * The backend deliberately does almost no cryptography: the dApp Connect
  * relay routes E2E-encrypted ciphertext (ML-KEM-768 + AES-256-GCM, performed
  * by the SDK and the wallet) and never sees plaintext or key material. The
- * sole primitive needed server-side is a timing-safe comparison for the
- * /metrics and /relay/stats bearer token. Any future primitive must be added
+ * primitives needed server-side are a timing-safe comparison for the
+ * /metrics and /relay/stats bearer token and the random relay delivery epoch.
+ * Any future primitive must be added
  * here, not inlined at a call site.
  */
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 /**
  * Constant-time string comparison for secret tokens. Length mismatches
@@ -23,4 +24,13 @@ export function timingSafeEqualStrings(expected: string, provided: string): bool
   const providedBuf = Buffer.from(provided);
   if (expectedBuf.length !== providedBuf.length) return false;
   return timingSafeEqual(expectedBuf, providedBuf);
+}
+
+/**
+ * Fresh relay delivery epoch: 128 random bits as 32 lowercase hex characters.
+ * The epoch is an opaque label for one channel record. It is not a secret and
+ * keys nothing; it only lets a receiver tell one relay lifetime from another.
+ */
+export function randomEpoch(): string {
+  return randomBytes(16).toString('hex');
 }

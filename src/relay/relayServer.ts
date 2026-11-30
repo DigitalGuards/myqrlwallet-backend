@@ -13,7 +13,12 @@ import { Server } from 'socket.io';
 import {
   ChannelManager,
   isClientType,
+  isValidEpoch,
+  MAX_CLAIM_NUMBER,
+  parseRedeliveryClaim,
+  toDeliveryEnvelope,
   type ClientType,
+  type DeliveryStamp,
   type RelayPayload,
 } from './channelManager.js';
 import { CONFIG } from '../config/index.js';
@@ -26,6 +31,7 @@ const RATE_LIMIT_MAX_MESSAGES = 100; // per window per IP
 const RATE_LIMIT_MAX_JOINS = 30; // per window per IP
 const RATE_LIMIT_MAX_CONNECTIONS = 60; // new connections per window per IP
 const RATE_LIMIT_MAX_CONTROL_EVENTS = 300; // ping/leave/close per window per IP
+const RATE_LIMIT_MAX_DELIVERY_ACKS = 300; // delivery_ack per window per IP
 const MAX_CHANNEL_ID_LENGTH = 128;
 const CHANNEL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const MAX_MESSAGE_BYTES = 256 * 1024;
@@ -45,6 +51,7 @@ interface ClientToServerEvents {
   message: (payload: unknown, callback: unknown) => void;
   leave_channel: (payload: unknown, callback: unknown) => void;
   close_channel: (payload: unknown, callback: unknown) => void;
+  delivery_ack: (payload: unknown, callback: unknown) => void;
   ping: (callback: unknown) => void;
 }
 
@@ -54,6 +61,11 @@ interface ServerToClientEvents {
 }
 
 export type RelayServer = Server<ClientToServerEvents, ServerToClientEvents>;
+
+export interface RelayOptions {
+  /** Redelivery switch. Defaults to CONFIG.RELAY_REDELIVERY_ENABLED, read when the relay is created. */
+  redeliveryEnabled?: boolean;
+}
 
 export interface RelayHandle {
   io: RelayServer;
@@ -102,7 +114,8 @@ function isValidChannelId(channelId: unknown): channelId is string {
 /**
  * Attach Socket.IO relay to an HTTP server.
  */
-export function createRelayServer(httpServer: HttpServer): RelayHandle {
+export function createRelayServer(httpServer: HttpServer, options: RelayOptions = {}): RelayHandle {
+  const redeliveryEnabled = options.redeliveryEnabled ?? CONFIG.RELAY_REDELIVERY_ENABLED;
   const io: RelayServer = new Server(httpServer, {
     cors: {
       // Relay allows all origins: it only routes E2E encrypted ciphertext
@@ -148,6 +161,11 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
     },
   });
 
+  /** Today's plain payload, or the numbered envelope for a receiver that negotiated redelivery. */
+  function envelopeFor(data: RelayPayload, delivery: DeliveryStamp | undefined): unknown {
+    return delivery === undefined ? data : toDeliveryEnvelope(data, delivery);
+  }
+
   function releaseDirectDelivery(socketId: string): void {
     const armed = directTransportListeners.get(socketId);
     if (armed) {
@@ -184,13 +202,13 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
         return;
       }
 
-      const nextPayload = channelManager.advanceDirectDelivery(socketId);
-      if (!nextPayload) {
+      const next = channelManager.advanceDelivery(socketId);
+      if (!next) {
         releaseDirectDelivery(socketId);
         return;
       }
 
-      target.volatile.emit('message', nextPayload);
+      target.volatile.emit('message', envelopeFor(next.data, next.delivery));
     };
     directTransportListeners.set(socketId, { transport, event: 'ready', listener: onReady });
     transport.once('ready', onReady);
@@ -222,6 +240,7 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
       message: number;
       join: number;
       control: number;
+      deliveryAck: number;
     };
     resetAt: number;
   }
@@ -280,7 +299,7 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
 
     if (!entry || now > entry.resetAt) {
       entry = {
-        counts: { connect: 0, handshake: 0, message: 0, join: 0, control: 0 },
+        counts: { connect: 0, handshake: 0, message: 0, join: 0, control: 0, deliveryAck: 0 },
         resetAt: now + RATE_LIMIT_WINDOW_MS,
       };
       rateLimits.set(ip, entry);
@@ -392,6 +411,7 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
       let joinedRoom = false;
       let joinedManager = false;
       let requestedChannelId: string | null = null;
+      let roomToLeave: string | null = null;
       try {
         if (!checkRateLimit(clientIp, 'join', RATE_LIMIT_MAX_JOINS)) {
           metrics.rateLimitHits.inc({ bucket: 'join' });
@@ -403,6 +423,9 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
         const channelId = data.channelId;
         const clientType = data.clientType;
         const publicKey = data.publicKey;
+        // A claim counts only when the switch is on and the field is valid.
+        // Anything else is a legacy join (R6).
+        const redeliveryClaim = redeliveryEnabled ? parseRedeliveryClaim(data.redelivery) : null;
 
         if (!isValidChannelId(channelId)) {
           callback?.({ success: false, error: 'Invalid channelId' });
@@ -436,7 +459,14 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
           joinedRoom = true;
         }
 
-        const result = channelManager.join(channelId, socket.id, clientType, publicKey, clientIp);
+        const result = channelManager.join(
+          channelId,
+          socket.id,
+          clientType,
+          publicKey,
+          clientIp,
+          redeliveryClaim
+        );
 
         if (!result.success) {
           if (joinedRoom) await socket.leave(channelId);
@@ -472,7 +502,10 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
               clientType: previousParticipant.clientType,
             });
           }
-          await socket.leave(previousChannelId);
+          // The room leave is awaited after the acknowledgement below (R10):
+          // nothing may be written to this socket between the join's list and
+          // its acknowledgement.
+          roomToLeave = previousChannelId;
         }
 
         metrics.channelJoins.inc({ status: 'success' });
@@ -485,6 +518,17 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
           clientType,
         });
 
+        metrics.redeliveryJoins.inc({
+          mode:
+            result.redelivery !== undefined
+              ? 'capable'
+              : !redeliveryEnabled
+                ? 'switch_off'
+                : data.redelivery === undefined
+                  ? 'legacy'
+                  : 'invalid',
+        });
+
         callback?.({
           success: true,
           bufferedMessages: result.bufferedMessages,
@@ -494,7 +538,12 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
           // on purpose so the peer drops its stored session instead of waiting.
           participants: result.participants,
           terminated: result.terminated,
+          ...(result.redelivery !== undefined ? { redelivery: result.redelivery } : {}),
         });
+
+        if (roomToLeave !== null) {
+          await Promise.resolve(socket.leave(roomToLeave)).catch(() => undefined);
+        }
       } catch {
         if (joinedManager && requestedChannelId) {
           channelManager.leave(socket.id, requestedChannelId);
@@ -569,13 +618,25 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
         if (!target || !armDirectDelivery(result.targetSocketId)) {
           releaseDirectDelivery(result.targetSocketId);
           target?.disconnect(true);
+          if (result.delivery !== undefined && result.targetClientType !== undefined) {
+            // R9: a receiver that negotiated redelivery keeps the entry, which
+            // its next join lists, so the sender sees a buffered message.
+            channelManager.revertHandoff(
+              channelId,
+              result.targetClientType,
+              result.delivery.number
+            );
+            callback?.({ success: true, buffered: true });
+            metrics.messagesRouted.inc({ status: 'buffered' });
+            return;
+          }
           callback?.({ success: false, error: 'Counterparty transport unavailable' });
           return;
         }
         // The transport was writable at admission and the delivery is reserved
         // until its actual transport drain. Volatile is a final race guard: it
         // prevents Socket.IO from silently creating a second unaccounted queue.
-        target.volatile.emit('message', canonicalPayload);
+        target.volatile.emit('message', envelopeFor(canonicalPayload, result.delivery));
         metrics.messagesRouted.inc({ status: 'delivered' });
         metrics.messageSize.observe(payloadSize);
       }
@@ -584,6 +645,42 @@ export function createRelayServer(httpServer: HttpServer): RelayHandle {
       if (result.buffered) {
         metrics.messagesRouted.inc({ status: 'buffered' });
       }
+    });
+
+    /**
+     * delivery_ack - A receiver confirms every numbered message up to `through`.
+     * Payload: { channelId: string, epoch: string, through: integer >= 1 }
+     * A confirmation that fails any check is ignored; the optional callback
+     * only reports whether it counted. Ignored entirely while the switch is off.
+     */
+    socket.on('delivery_ack', (payload, rawCallback) => {
+      const callback = toAck(rawCallback);
+      if (!redeliveryEnabled) {
+        callback?.({ success: false });
+        return;
+      }
+      if (!checkRateLimit(clientIp, 'deliveryAck', RATE_LIMIT_MAX_DELIVERY_ACKS)) {
+        metrics.rateLimitHits.inc({ bucket: 'delivery_ack' });
+        callback?.({ success: false });
+        return;
+      }
+      const data = isRecord(payload) ? payload : {};
+      const { channelId, epoch, through } = data;
+      if (
+        !isValidChannelId(channelId) ||
+        !isValidEpoch(epoch) ||
+        typeof through !== 'number' ||
+        !Number.isSafeInteger(through) ||
+        through < 1 ||
+        through > MAX_CLAIM_NUMBER
+      ) {
+        metrics.deliveryAcks.inc({ result: 'invalid' });
+        callback?.({ success: false });
+        return;
+      }
+      const accepted = channelManager.confirm(channelId, socket.id, epoch, through);
+      metrics.deliveryAcks.inc({ result: accepted ? 'accepted' : 'ignored' });
+      callback?.({ success: accepted });
     });
 
     /**
