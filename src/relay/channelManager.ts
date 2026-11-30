@@ -408,11 +408,7 @@ class ChannelManager {
     // A claim for this record's epoch that is above the highest number the
     // relay has issued for the direction cannot come from an honest receiver.
     // It is treated as invalid, so the join is a legacy join.
-    const claimAhead =
-      redelivery !== null &&
-      redelivery !== undefined &&
-      redelivery.epoch === channel.epoch &&
-      redelivery.last > direction.next - 1;
+    const claimAhead = redelivery?.epoch === channel.epoch && redelivery.last > direction.next - 1;
     if (redelivery && !claimAhead) {
       redeliveryAck = this.joinCapable(channel, clientType, direction, redelivery);
       buffered = this.listAboveAcked(channel, clientType, direction);
