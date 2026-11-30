@@ -1335,7 +1335,44 @@ describe('Relay redelivery', function () {
       }
     });
 
-    it('disconnects the socket and counts it when the old room cannot be left', async () => {
+    it('writes only the acknowledgement to a capable socket that switches channels, then leaves the old room', async () => {
+      const relay = await startRelay();
+      const dapp = await connect(relay.port);
+      const wallet = await connect(relay.port);
+      try {
+        await joinChannel(dapp, 'order-b', 'dapp');
+        await joinChannel(wallet, 'order-a', 'wallet', wireClaim);
+        await sendMessage(dapp, 'order-b', 'waiting'); // pending for the wallet's next channel
+        const serverSocket = relay.io.sockets.sockets.get(wallet.id);
+        const events = [];
+        const originalLeave = serverSocket.leave.bind(serverSocket);
+        serverSocket.leave = (room) => {
+          events.push(`leave:${room}`);
+          return originalLeave(room);
+        };
+        const transport = serverSocket.conn.transport;
+        const originalSend = transport.send.bind(transport);
+        transport.send = (packets) => {
+          for (const packet of Array.isArray(packets) ? packets : [packets]) {
+            if (typeof packet.data !== 'string') continue;
+            events.push(packet.data.includes('bufferedMessages') ? 'ack' : 'other');
+          }
+          return originalSend(packets);
+        };
+
+        const ack = await joinChannel(wallet, 'order-b', 'wallet', wireClaim);
+        expect(ack.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([1]);
+        await tick();
+        // Nothing is written between the list and the acknowledgement; the room leave follows it.
+        expect(events).to.deep.equal(['ack', 'leave:order-a']);
+      } finally {
+        await disconnect(dapp);
+        await disconnect(wallet);
+        relay.cleanup();
+      }
+    });
+
+    it('disconnects a capable socket and counts it when the old room cannot be left', async () => {
       const relay = await startRelay();
       const dapp = await connect(relay.port);
       const wallet = await connect(relay.port);
@@ -1346,10 +1383,27 @@ describe('Relay redelivery', function () {
         const count = async () => (await metrics.roomLeaveFailures.get()).values[0].value;
         const before = await count();
         const gone = waitForEvent(wallet, 'disconnect');
-        const ack = await joinChannel(wallet, 'leave-b', 'wallet');
+        const ack = await joinChannel(wallet, 'leave-b', 'wallet', wireClaim);
         expect(ack.success).to.equal(true);
         await gone;
         expect(await count()).to.equal(before + 1);
+      } finally {
+        await disconnect(dapp);
+        relay.cleanup();
+      }
+    });
+
+    it('fails a legacy channel switch when the old room cannot be left, as before', async () => {
+      const relay = await startRelay();
+      const dapp = await connect(relay.port);
+      const wallet = await connect(relay.port);
+      try {
+        await joinChannel(dapp, 'leave-lb', 'dapp');
+        await joinChannel(wallet, 'leave-la', 'wallet');
+        relay.io.sockets.sockets.get(wallet.id).leave = () => Promise.reject(new Error('boom'));
+        const ack = await joinChannel(wallet, 'leave-lb', 'wallet');
+        expect(ack).to.deep.equal({ success: false, error: 'Unable to join channel' });
+        expect(wallet.connected).to.equal(true);
       } finally {
         await disconnect(dapp);
         relay.cleanup();

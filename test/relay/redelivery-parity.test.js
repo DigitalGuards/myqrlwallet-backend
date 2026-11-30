@@ -5,8 +5,11 @@
  */
 
 import * as chai from 'chai';
+import { createServer } from 'http';
+import { io as ioc } from 'socket.io-client';
 import { CONFIG } from '../../src/config/index.js';
 import { ChannelManager } from '../../src/relay/channelManager.js';
+import { createRelayServer } from '../../src/relay/relayServer.js';
 
 const { expect } = chai;
 
@@ -52,6 +55,59 @@ describe('Relay parity with no redelivery', () => {
       CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL = originals.perChannel;
       CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP = originals.perIp;
       CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL = originals.global;
+    }
+  });
+
+  it('leaves the previous room before it acknowledges a channel switch', async () => {
+    const httpServer = createServer();
+    const { io, destroy } = createRelayServer(httpServer);
+    await new Promise((resolve) => httpServer.listen(0, resolve));
+    const url = `http://127.0.0.1:${httpServer.address().port}`;
+    const open = () =>
+      new Promise((resolve, reject) => {
+        const socket = ioc(url, {
+          path: '/relay',
+          transports: ['websocket'],
+          forceNew: true,
+          reconnection: false,
+        });
+        socket.on('connect', () => resolve(socket));
+        socket.on('connect_error', reject);
+      });
+    const join = (socket, channelId) =>
+      new Promise((resolve) => {
+        socket.emit('join_channel', { channelId, clientType: 'wallet' }, resolve);
+      });
+    const wallet = await open();
+    try {
+      expect((await join(wallet, 'parity-room-a')).success).to.equal(true);
+      const serverSocket = io.sockets.sockets.get(wallet.id);
+      const events = [];
+      const originalLeave = serverSocket.leave.bind(serverSocket);
+      serverSocket.leave = (room) => {
+        events.push(`leave:${room}`);
+        return originalLeave(room);
+      };
+      const transport = serverSocket.conn.transport;
+      const originalSend = transport.send.bind(transport);
+      transport.send = (packets) => {
+        for (const packet of Array.isArray(packets) ? packets : [packets]) {
+          if (typeof packet.data === 'string' && packet.data.includes('bufferedMessages')) {
+            events.push('ack');
+          }
+        }
+        return originalSend(packets);
+      };
+
+      expect((await join(wallet, 'parity-room-b')).success).to.equal(true);
+      expect(events).to.deep.equal(['leave:parity-room-a', 'ack']);
+      expect(io.sockets.adapter.rooms.get('parity-room-a')?.has(serverSocket.id) ?? false).to.equal(
+        false
+      );
+    } finally {
+      wallet.disconnect();
+      destroy();
+      httpServer.close();
     }
   });
 });

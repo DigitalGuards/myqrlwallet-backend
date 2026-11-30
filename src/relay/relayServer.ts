@@ -502,14 +502,20 @@ export function createRelayServer(httpServer: HttpServer, options: RelayOptions 
               clientType: previousParticipant.clientType,
             });
           }
-          // The room leave is awaited after the acknowledgement below (R10):
-          // nothing may be written to this socket between the join's list and
-          // its acknowledgement.
-          roomToLeave = previousChannelId;
-          // The socket's delivery reservation belongs to the channel it left.
-          // Release it so frames of the new channel are written or pumped on
-          // their own and nothing waits on a drain tied to the old channel.
-          releaseDirectDelivery(socket.id);
+          if (result.redelivery !== undefined) {
+            // Capable join: the room leave is awaited after the acknowledgement
+            // below (R10), so nothing is written to this socket between the
+            // join's list and its acknowledgement. The socket's delivery
+            // reservation belongs to the channel it left; release it so frames
+            // of the new channel are written or pumped on their own.
+            roomToLeave = previousChannelId;
+            releaseDirectDelivery(socket.id);
+          } else {
+            // Every other join keeps the order it always had: the room leave is
+            // awaited before the join event and the acknowledgement, and a
+            // failed leave fails the join.
+            await socket.leave(previousChannelId);
+          }
         }
 
         metrics.channelJoins.inc({ status: 'success' });
