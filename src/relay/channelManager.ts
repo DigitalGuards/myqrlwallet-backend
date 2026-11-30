@@ -111,6 +111,11 @@ interface BufferedMessage {
   number: number;
   /** Written or returned at least once. Only entries for a capable receiver stay in this state. */
   handed: boolean;
+  /**
+   * The entry backs the live reservation of its target: its frame may still be
+   * in the transport. It counts as in-flight, so no budget shortage releases it.
+   */
+  inflight: boolean;
 }
 
 /** Redelivery bookkeeping for one direction (named by its receiver role). */
@@ -119,6 +124,17 @@ interface Direction {
   handed: number;
   acked: number;
   capable: boolean;
+}
+
+/** The oldest handed entry that does not back a live reservation. */
+function firstReleasable(
+  entries: ReadonlySet<BufferedMessage> | undefined
+): BufferedMessage | undefined {
+  if (!entries) return undefined;
+  for (const entry of entries) {
+    if (!entry.inflight) return entry;
+  }
+  return undefined;
 }
 
 function newDirection(): Direction {
@@ -204,6 +220,8 @@ interface DirectDeliveryReservation {
   channel: Channel;
   sourceIp: string;
   sizeBytes: number;
+  /** Set for a capable receiver, whose frame is kept as an entry instead of reserved bytes. */
+  entry?: BufferedMessage;
 }
 
 class ChannelManager {
@@ -662,6 +680,7 @@ class ChannelManager {
       // legacy receiver's frame is reserved exactly as before and forgotten.
       let reservedBytes = sizeBytes;
       let delivery: DeliveryStamp | undefined;
+      let reservedEntry: BufferedMessage | undefined;
       if (capable) {
         this.evictLowestIfFull(channel, otherClientType);
         const entry: BufferedMessage = {
@@ -673,14 +692,22 @@ class ChannelManager {
           channel,
           number,
           handed: false,
+          inflight: false,
         };
         channel.messageBuffer.push(entry);
         this.retainBufferedBytes(channel, entry);
         this.markHanded(entry);
+        entry.inflight = true;
+        reservedEntry = entry;
         reservedBytes = 0;
         delivery = { epoch: channel.epoch, number };
       }
-      const reservation = { channel, sourceIp, sizeBytes: reservedBytes };
+      const reservation: DirectDeliveryReservation = {
+        channel,
+        sourceIp,
+        sizeBytes: reservedBytes,
+        ...(reservedEntry ? { entry: reservedEntry } : {}),
+      };
       this.directDeliveries.set(targetSocketId, reservation);
       if (reservedBytes > 0) {
         channel.directInflightBytes += reservedBytes;
@@ -718,6 +745,7 @@ class ChannelManager {
       channel,
       number: direction.next++,
       handed: false,
+      inflight: false,
     };
     channel.messageBuffer.push(bufferedMessage);
     this.retainBufferedBytes(channel, bufferedMessage);
@@ -772,19 +800,19 @@ class ChannelManager {
         CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL
       ) {
         refusal = 'Channel buffered-byte capacity exceeded';
-        victim = channel.messageBuffer.find((msg) => msg.handed);
+        victim = channel.messageBuffer.find((msg) => msg.handed && !msg.inflight);
       } else if (
         sourceBytes - sourceEvictSize + sizeBytes >
         CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP
       ) {
         refusal = 'Per-IP buffered-byte capacity exceeded';
-        victim = this.handedByIp.get(sourceIp)?.values().next().value;
+        victim = firstReleasable(this.handedByIp.get(sourceIp));
       } else if (
         this.totalBufferedBytes + this.totalDirectInflightBytes - evictSize + sizeBytes >
         CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL
       ) {
         refusal = 'Global buffered-byte capacity exceeded';
-        victim = this.handedGlobal.values().next().value;
+        victim = firstReleasable(this.handedGlobal);
       } else {
         return null;
       }
@@ -848,6 +876,7 @@ class ChannelManager {
     const reservation = this.directDeliveries.get(socketId);
     if (!reservation) return;
     this.directDeliveries.delete(socketId);
+    if (reservation.entry) reservation.entry.inflight = false;
     reservation.channel.directInflightBytes = Math.max(
       0,
       reservation.channel.directInflightBytes - reservation.sizeBytes
@@ -895,7 +924,13 @@ class ChannelManager {
 
     if (direction.capable) {
       this.markHanded(next);
-      this.directDeliveries.set(socketId, { channel, sourceIp: next.sourceIp, sizeBytes: 0 });
+      next.inflight = true;
+      this.directDeliveries.set(socketId, {
+        channel,
+        sourceIp: next.sourceIp,
+        sizeBytes: 0,
+        entry: next,
+      });
       return { data: next.data, delivery: { epoch: channel.epoch, number: next.number } };
     }
 

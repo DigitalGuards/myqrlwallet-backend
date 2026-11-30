@@ -874,9 +874,11 @@ describe('Relay redelivery', function () {
     });
 
     const size = Buffer.byteLength(JSON.stringify(payloadOf('bound-budget', 'x'.repeat(40))));
+    const two = size * 2;
     const roomy = size * 100;
+    const msg = payloadOf('bound-budget', 'x'.repeat(40));
 
-    function scenario(name, budgets, ipOf, refusal) {
+    function scenario(name, budgets, refusal) {
       it(`releases handed entries before refusing: ${name} budget`, () => {
         withBudgets(budgets, () => {
           const cm = new ChannelManager({ canSocketReceive: () => true });
@@ -884,24 +886,26 @@ describe('Relay redelivery', function () {
             const id = `bound-${name}`;
             cm.join(id, 'w', 'wallet', undefined, undefined, claim);
             cm.join(id, 'd', 'dapp', TEST_DAPP_PK);
-            const msg = payloadOf('bound-budget', 'x'.repeat(40));
-            // 1 is handed (direct), the budget is full.
-            const first = cm.routeMessage(id, 'd', msg, ipOf(0));
-            expect(first.delivery.number).to.equal(1);
+            // 1 is handed and drained; 2 is handed and in flight. The budget (two messages) is full.
+            expect(cm.routeMessage(id, 'd', msg, 'a').delivery.number).to.equal(1);
+            cm.releaseDirectDelivery('w');
+            expect(cm.routeMessage(id, 'd', msg, 'a').delivery.number).to.equal(2);
+            expect(cm.getStats().totalHandedEntries).to.equal(2);
+            // 3 waits behind the reservation. Entry 1 (confirmed by nobody, not in
+            // flight) is released to make room; entry 2 stays.
+            const third = cm.routeMessage(id, 'd', msg, 'a');
+            expect(third.error).to.equal(undefined);
+            expect(third.buffered).to.equal(true);
             expect(cm.getStats().totalHandedEntries).to.equal(1);
-            // 2 waits behind the reservation; 1 is released to make room.
-            const second = cm.routeMessage(id, 'd', msg, ipOf(1));
-            expect(second.error).to.equal(undefined);
-            expect(second.buffered).to.equal(true);
-            expect(cm.getStats().totalHandedEntries).to.equal(0);
             expect(cm.getStats().totalBufferedMessages).to.equal(1);
-            // Nothing handed is left: the next message is refused with today's text.
-            const third = cm.routeMessage(id, 'd', msg, ipOf(2));
-            expect(third.error).to.equal(refusal);
-            // The pending entry is kept and numbered 2.
+            // The only handed entry left is in flight, so 4 is refused with today's text.
+            const fourth = cm.routeMessage(id, 'd', msg, 'a');
+            expect(fourth.error).to.equal(refusal);
+            expect(cm.getStats().totalHandedEntries).to.equal(1);
+            // Entries 2 and 3 survive and are listed in order.
             cm.leave('w', id);
             const list = cm.join(id, 'w2', 'wallet', undefined, undefined, claim);
-            expect(list.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([2]);
+            expect(list.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([2, 3]);
           } finally {
             cm.destroy();
           }
@@ -912,21 +916,19 @@ describe('Relay redelivery', function () {
     scenario(
       'channel',
       {
-        RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: size,
+        RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: two,
         RELAY_MAX_BUFFERED_BYTES_PER_IP: roomy,
         RELAY_MAX_BUFFERED_BYTES_GLOBAL: roomy,
       },
-      () => 'a',
       'Channel buffered-byte capacity exceeded'
     );
     scenario(
       'ip',
       {
         RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: roomy,
-        RELAY_MAX_BUFFERED_BYTES_PER_IP: size,
+        RELAY_MAX_BUFFERED_BYTES_PER_IP: two,
         RELAY_MAX_BUFFERED_BYTES_GLOBAL: roomy,
       },
-      () => 'a',
       'Per-IP buffered-byte capacity exceeded'
     );
     scenario(
@@ -934,31 +936,61 @@ describe('Relay redelivery', function () {
       {
         RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: roomy,
         RELAY_MAX_BUFFERED_BYTES_PER_IP: roomy,
-        RELAY_MAX_BUFFERED_BYTES_GLOBAL: size,
+        RELAY_MAX_BUFFERED_BYTES_GLOBAL: two,
       },
-      () => 'a',
       'Global buffered-byte capacity exceeded'
     );
 
     it('releases a handed entry before the direct-path check, keeping the direct write', () => {
       withBudgets(
         {
-          RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: size,
-          RELAY_MAX_BUFFERED_BYTES_PER_IP: size,
-          RELAY_MAX_BUFFERED_BYTES_GLOBAL: size,
+          RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: two,
+          RELAY_MAX_BUFFERED_BYTES_PER_IP: two,
+          RELAY_MAX_BUFFERED_BYTES_GLOBAL: two,
         },
         () => {
           const cm = new ChannelManager({ canSocketReceive: () => true });
           try {
             cm.join('bound-direct', 'w', 'wallet', undefined, undefined, claim);
             cm.join('bound-direct', 'd', 'dapp', TEST_DAPP_PK);
-            const msg = payloadOf('bound-budget', 'x'.repeat(40));
             expect(cm.routeMessage('bound-direct', 'd', msg, 'a').delivery.number).to.equal(1);
             cm.releaseDirectDelivery('w'); // drained and ready
-            const second = cm.routeMessage('bound-direct', 'd', msg, 'a');
-            expect(second.targetSocketId).to.equal('w');
-            expect(second.delivery.number).to.equal(2);
-            expect(second.buffered).to.equal(false);
+            expect(cm.routeMessage('bound-direct', 'd', msg, 'a').delivery.number).to.equal(2);
+            cm.releaseDirectDelivery('w');
+            // The budget holds entries 1 and 2. The third frame still goes out
+            // directly, after entry 1 is released.
+            const third = cm.routeMessage('bound-direct', 'd', msg, 'a');
+            expect(third.targetSocketId).to.equal('w');
+            expect(third.delivery.number).to.equal(3);
+            expect(third.buffered).to.equal(false);
+            expect(cm.getStats().totalHandedEntries).to.equal(2);
+          } finally {
+            cm.destroy();
+          }
+        }
+      );
+    });
+
+    it('never releases the entry of a frame that is still in flight', () => {
+      withBudgets(
+        {
+          RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: size,
+          RELAY_MAX_BUFFERED_BYTES_PER_IP: roomy,
+          RELAY_MAX_BUFFERED_BYTES_GLOBAL: roomy,
+        },
+        () => {
+          const cm = new ChannelManager({ canSocketReceive: () => true });
+          try {
+            cm.join('bound-inflight', 'w', 'wallet', undefined, undefined, claim);
+            cm.join('bound-inflight', 'd', 'dapp', TEST_DAPP_PK);
+            expect(cm.routeMessage('bound-inflight', 'd', msg, 'a').delivery.number).to.equal(1);
+            // The first frame is in flight and fills the budget: today's refusal.
+            const refused = cm.routeMessage('bound-inflight', 'd', msg, 'a');
+            expect(refused.error).to.equal('Channel buffered-byte capacity exceeded');
+            expect(cm.getStats().totalHandedEntries).to.equal(1);
+            // Once the transport drains, the entry is releasable.
+            cm.releaseDirectDelivery('w');
+            expect(cm.routeMessage('bound-inflight', 'd', msg, 'a').delivery.number).to.equal(2);
             expect(cm.getStats().totalHandedEntries).to.equal(1);
           } finally {
             cm.destroy();
@@ -970,21 +1002,24 @@ describe('Relay redelivery', function () {
     it('does not release another address handed entries when one address is short', () => {
       withBudgets(
         {
-          RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: size * 100,
-          RELAY_MAX_BUFFERED_BYTES_PER_IP: size,
-          RELAY_MAX_BUFFERED_BYTES_GLOBAL: size * 100,
+          RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: roomy,
+          RELAY_MAX_BUFFERED_BYTES_PER_IP: two,
+          RELAY_MAX_BUFFERED_BYTES_GLOBAL: roomy,
         },
         () => {
           const cm = new ChannelManager({ canSocketReceive: () => true });
           try {
             cm.join('bound-scope', 'w', 'wallet', undefined, undefined, claim);
             cm.join('bound-scope', 'd', 'dapp', TEST_DAPP_PK);
-            const msg = payloadOf('bound-budget', 'x'.repeat(40));
             expect(cm.routeMessage('bound-scope', 'd', msg, 'b').delivery.number).to.equal(1);
+            cm.releaseDirectDelivery('w');
+            // Address a: 2 in flight (handed), 3 pending. Its budget is full.
+            expect(cm.routeMessage('bound-scope', 'd', msg, 'a').delivery.number).to.equal(2);
             expect(cm.routeMessage('bound-scope', 'd', msg, 'a').buffered).to.equal(true);
             const refused = cm.routeMessage('bound-scope', 'd', msg, 'a');
-            expect(refused.error).to.include('Per-IP');
-            expect(cm.getStats().totalHandedEntries).to.equal(1);
+            expect(refused.error).to.equal('Per-IP buffered-byte capacity exceeded');
+            // Address b's handed entry 1 is outside the short budget's scope.
+            expect(cm.getStats().totalHandedEntries).to.equal(2);
           } finally {
             cm.destroy();
           }
