@@ -147,6 +147,47 @@ transport delivery. A slow counterparty cannot grow Socket.IO's internal
 egress queue without bound; accepted buffered payloads are delivered on its
 next reconnect. Custom relay control events also share a per-IP rate limit.
 
+#### Relay redelivery (receiver acknowledgement)
+
+Without redelivery the relay hands a message to the receiver's socket and keeps
+no copy. A message written to a socket that is closing or half-open is lost.
+With redelivery the relay keeps each message until the receiver confirms it and
+lists it again when the receiver rejoins. The feature is off unless
+`RELAY_REDELIVERY_ENABLED=true`. A client that does not send the `redelivery`
+join field sees the same envelope, acknowledgements, refusals and texts as
+before, and never receives a message twice.
+
+| Where | Field or event | Meaning |
+|---|---|---|
+| `join_channel` request | `redelivery: { v: 1, epoch: string or null, last: integer >= 0 }` | The receiver supports redelivery. `epoch` and `last` are the position it last processed (`null` and `0` when it has none). A missing or invalid field makes the join a legacy join. |
+| `join_channel` ack | `redelivery: { v: 1, epoch: string, through: integer >= 0 }` | Redelivery is active for this socket. Absent when the switch is off, on a tombstone, or when the request had no valid field. |
+| `join_channel` ack | `bufferedMessages` | With the field: every retained message above `through`, ascending, numbered (at most 50). Without it: the pending messages, as before. |
+| `message`, relay to receiver | `deliveryEpoch`, `deliveryNumber` | Added to the envelope only for a receiver whose join carried the field. |
+| `delivery_ack`, receiver to relay | `{ channelId, epoch, through }` | Cumulative confirmation of every message up to `through`. The callback is optional and receives `{ success: boolean }`. |
+
+`epoch` is an opaque label of one channel record (`^[A-Za-z0-9_-]{1,64}$`, 32
+hex characters from the relay). A restart or the expiry of an empty channel
+record starts a new epoch and numbering from 1. Numbers count per direction and
+cover every accepted message. The relay never inspects the encrypted `message`
+value.
+
+A `delivery_ack` counts only from the socket holding the receiving role, with
+redelivery negotiated, for the current epoch, and for a number the relay has
+handed out and not yet confirmed. Anything else is ignored. Confirmations use
+their own rate bucket of 300 per minute per address.
+
+Bounds: at most 50 retained messages per direction, kept for at most 5 minutes
+from acceptance. Retained messages count once in the existing per-channel,
+per-address and global byte budgets. Before a sender is refused for a byte
+budget, the relay releases handed messages (oldest first) within the scope of
+the budget that is short. A sender is refused only where the relay refused before.
+If a hand-off to a capable receiver fails, the message stays pending and the
+sender's acknowledgement is `{ success: true, buffered: true }`. Closing a
+channel releases all of its retained messages. New Prometheus metrics:
+`relay_handed_entries`, `relay_handed_bytes`, `relay_redelivered_entries_total`,
+`relay_delivery_acks_total`, `relay_evicted_entries_total` and
+`relay_redelivery_joins_total`.
+
 ### Transaction History Example
 
 ```bash
