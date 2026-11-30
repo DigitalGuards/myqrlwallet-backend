@@ -506,6 +506,10 @@ export function createRelayServer(httpServer: HttpServer, options: RelayOptions 
           // nothing may be written to this socket between the join's list and
           // its acknowledgement.
           roomToLeave = previousChannelId;
+          // The socket's delivery reservation belongs to the channel it left.
+          // Release it so frames of the new channel are written or pumped on
+          // their own and nothing waits on a drain tied to the old channel.
+          releaseDirectDelivery(socket.id);
         }
 
         metrics.channelJoins.inc({ status: 'success' });
@@ -542,7 +546,14 @@ export function createRelayServer(httpServer: HttpServer, options: RelayOptions 
         });
 
         if (roomToLeave !== null) {
-          await Promise.resolve(socket.leave(roomToLeave)).catch(() => undefined);
+          try {
+            await socket.leave(roomToLeave);
+          } catch {
+            // Room membership must agree with the channel this socket is bound
+            // to. After a failed leave the socket is disconnected.
+            metrics.roomLeaveFailures.inc();
+            socket.disconnect(true);
+          }
         }
       } catch {
         if (joinedManager && requestedChannelId) {
@@ -655,10 +666,9 @@ export function createRelayServer(httpServer: HttpServer, options: RelayOptions 
      */
     socket.on('delivery_ack', (payload, rawCallback) => {
       const callback = toAck(rawCallback);
-      if (!redeliveryEnabled) {
-        callback?.({ success: false });
-        return;
-      }
+      // With the switch off the event is ignored without any reply, as on a
+      // relay that has no such handler.
+      if (!redeliveryEnabled) return;
       if (!checkRateLimit(clientIp, 'deliveryAck', RATE_LIMIT_MAX_DELIVERY_ACKS)) {
         metrics.rateLimitHits.inc({ bucket: 'delivery_ack' });
         callback?.({ success: false });
@@ -678,9 +688,9 @@ export function createRelayServer(httpServer: HttpServer, options: RelayOptions 
         callback?.({ success: false });
         return;
       }
-      const accepted = channelManager.confirm(channelId, socket.id, epoch, through);
-      metrics.deliveryAcks.inc({ result: accepted ? 'accepted' : 'ignored' });
-      callback?.({ success: accepted });
+      const result = channelManager.confirm(channelId, socket.id, epoch, through);
+      metrics.deliveryAcks.inc({ result });
+      callback?.({ success: result !== 'ignored' });
     });
 
     /**

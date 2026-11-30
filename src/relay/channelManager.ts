@@ -405,7 +405,15 @@ class ChannelManager {
     const direction = channel.directions[clientType];
     let buffered: unknown[];
     let redeliveryAck: RedeliveryAck | undefined;
-    if (redelivery) {
+    // A claim for this record's epoch that is above the highest number the
+    // relay has issued for the direction cannot come from an honest receiver.
+    // It is treated as invalid, so the join is a legacy join.
+    const claimAhead =
+      redelivery !== null &&
+      redelivery !== undefined &&
+      redelivery.epoch === channel.epoch &&
+      redelivery.last > direction.next - 1;
+    if (redelivery && !claimAhead) {
       redeliveryAck = this.joinCapable(channel, clientType, direction, redelivery);
       buffered = this.listAboveAcked(channel, clientType, direction);
     } else {
@@ -465,7 +473,6 @@ class ChannelManager {
       this.releaseUpTo(channel, clientType, claim.last);
       direction.acked = Math.max(direction.acked, claim.last);
       direction.handed = Math.max(direction.handed, claim.last);
-      if (claim.last >= direction.next) direction.next = claim.last + 1;
     }
     return { v: 1, epoch: channel.epoch, through: direction.acked };
   }
@@ -479,7 +486,8 @@ class ChannelManager {
     const listed: DeliveryEnvelope[] = [];
     let redelivered = 0;
     for (const msg of channel.messageBuffer) {
-      if (msg.targetClientType !== clientType || msg.number <= direction.acked) continue;
+      if (msg.targetClientType !== clientType) continue;
+      if (msg.handed && msg.number <= direction.acked) continue;
       if (msg.handed) redelivered += 1;
       else this.markHanded(msg);
       direction.handed = Math.max(direction.handed, msg.number);
@@ -490,9 +498,15 @@ class ChannelManager {
   }
 
   /** Release every entry of a direction with a number at or below `through`. */
-  private releaseUpTo(channel: Channel, clientType: ClientType, through: number): void {
+  private releaseUpTo(
+    channel: Channel,
+    clientType: ClientType,
+    through: number,
+    onlyHanded = false
+  ): void {
     channel.messageBuffer = channel.messageBuffer.filter((msg) => {
       if (msg.targetClientType !== clientType || msg.number > through) return true;
+      if (onlyHanded && !msg.handed) return true;
       this.dropEntryAccounting(channel, msg);
       return false;
     });
@@ -503,17 +517,28 @@ class ChannelManager {
    * socket holding the role, with redelivery negotiated, for this record's
    * epoch, and for a number the relay has handed out and not yet confirmed.
    */
-  confirm(channelId: string, socketId: string, epoch: string, through: number): boolean {
+  confirm(
+    channelId: string,
+    socketId: string,
+    epoch: string,
+    through: number
+  ): 'accepted' | 'pending_kept' | 'ignored' {
     const channel = this.channels.get(channelId);
-    if (!channel || channel.terminated) return false;
+    if (!channel || channel.terminated) return 'ignored';
     const participant = channel.participants.get(socketId);
-    if (!participant) return false;
+    if (!participant) return 'ignored';
     const direction = channel.directions[participant.clientType];
-    if (!direction.capable || epoch !== channel.epoch) return false;
-    if (!(through > direction.acked && through <= direction.handed)) return false;
-    this.releaseUpTo(channel, participant.clientType, through);
+    if (!direction.capable || epoch !== channel.epoch) return 'ignored';
+    if (!(through > direction.acked && through <= direction.handed)) return 'ignored';
+    // Only handed entries are released. A pending entry at or below `through`
+    // was never sent and stays (the receiver's filter discards it if it is).
+    const pendingBelow = channel.messageBuffer.some(
+      (msg) =>
+        msg.targetClientType === participant.clientType && !msg.handed && msg.number <= through
+    );
+    this.releaseUpTo(channel, participant.clientType, through, true);
     direction.acked = through;
-    return true;
+    return pendingBelow ? 'pending_kept' : 'accepted';
   }
 
   /**
@@ -671,6 +696,7 @@ class ChannelManager {
       targetSocketId &&
       this.canSocketReceive(targetSocketId) &&
       !this.directDeliveries.has(targetSocketId) &&
+      !this.hasPending(channel, otherClientType) &&
       this.admit(channel, sourceIp, sizeBytes, otherClientType, capable) === null
     ) {
       const number = direction.next++;
@@ -754,6 +780,11 @@ class ChannelManager {
     return { ...backpressureContext, buffered: true };
   }
 
+  /** True when a direction holds an entry that was never handed. A direct write must not overtake it. */
+  private hasPending(channel: Channel, role: ClientType): boolean {
+    return channel.messageBuffer.some((msg) => msg.targetClientType === role && !msg.handed);
+  }
+
   /** The entry the count cap would evict for this direction, if it is full. */
   private lowestIfFull(channel: Channel, role: ClientType): BufferedMessage | undefined {
     let count = 0;
@@ -788,38 +819,72 @@ class ChannelManager {
     addsEntry: boolean
   ): string | null {
     for (;;) {
-      const evict = addsEntry ? this.lowestIfFull(channel, role) : undefined;
-      const evictSize = evict?.sizeBytes ?? 0;
-      const sourceEvictSize = evict?.sourceIp === sourceIp ? evictSize : 0;
-      const sourceBytes = this.bufferedBytesByIp.get(sourceIp) ?? 0;
+      const dirEvict = addsEntry ? this.lowestIfFull(channel, role) : undefined;
+      const credits = dirEvict ? [dirEvict] : [];
+      const short = this.shortage(channel, sourceIp, sizeBytes, credits);
+      if (!short) return null;
 
+      // 1. Release a handed entry (oldest first) within the short budget's scope.
+      //    The entry backing a live reservation is in flight and stays.
       let victim: BufferedMessage | undefined;
-      let refusal: string;
-      if (
-        channel.bufferedBytes + channel.directInflightBytes - evictSize + sizeBytes >
-        CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL
-      ) {
-        refusal = 'Channel buffered-byte capacity exceeded';
+      if (short.scope === 'channel') {
         victim = channel.messageBuffer.find((msg) => msg.handed && !msg.inflight);
-      } else if (
-        sourceBytes - sourceEvictSize + sizeBytes >
-        CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP
-      ) {
-        refusal = 'Per-IP buffered-byte capacity exceeded';
+      } else if (short.scope === 'ip') {
         victim = firstReleasable(this.handedByIp.get(sourceIp));
-      } else if (
-        this.totalBufferedBytes + this.totalDirectInflightBytes - evictSize + sizeBytes >
-        CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL
-      ) {
-        refusal = 'Global buffered-byte capacity exceeded';
-        victim = firstReleasable(this.handedGlobal);
       } else {
-        return null;
+        victim = firstReleasable(this.handedGlobal);
       }
-      if (!victim) return refusal;
-      victim.channel.messageBuffer.splice(victim.channel.messageBuffer.indexOf(victim), 1);
-      this.dropEntryAccounting(victim.channel, victim, 'budget');
+      if (victim) {
+        victim.channel.messageBuffer.splice(victim.channel.messageBuffer.indexOf(victim), 1);
+        this.dropEntryAccounting(victim.channel, victim, 'budget');
+        continue;
+      }
+
+      // 2. The relay's older rule: a channel holding 50 or more entries in total
+      //    gives up its overall oldest entry, and that entry's bytes count as
+      //    freed. It applies only when that is enough to take the message.
+      if (addsEntry && channel.messageBuffer.length >= MAX_BUFFERED_MESSAGES) {
+        const oldest = channel.messageBuffer.find((msg) => !msg.inflight && msg !== dirEvict);
+        if (oldest && !this.shortage(channel, sourceIp, sizeBytes, [...credits, oldest])) {
+          channel.messageBuffer.splice(channel.messageBuffer.indexOf(oldest), 1);
+          this.dropEntryAccounting(channel, oldest, 'count');
+          return null;
+        }
+      }
+      return short.refusal;
     }
+  }
+
+  /** The first byte budget the message would exceed, given entries about to be removed. */
+  private shortage(
+    channel: Channel,
+    sourceIp: string,
+    sizeBytes: number,
+    credits: BufferedMessage[]
+  ): { refusal: string; scope: 'channel' | 'ip' | 'global' } | null {
+    let freed = 0;
+    let sourceFreed = 0;
+    for (const entry of credits) {
+      freed += entry.sizeBytes;
+      if (entry.sourceIp === sourceIp) sourceFreed += entry.sizeBytes;
+    }
+    const sourceBytes = this.bufferedBytesByIp.get(sourceIp) ?? 0;
+    if (
+      channel.bufferedBytes + channel.directInflightBytes - freed + sizeBytes >
+      CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL
+    ) {
+      return { refusal: 'Channel buffered-byte capacity exceeded', scope: 'channel' };
+    }
+    if (sourceBytes - sourceFreed + sizeBytes > CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP) {
+      return { refusal: 'Per-IP buffered-byte capacity exceeded', scope: 'ip' };
+    }
+    if (
+      this.totalBufferedBytes + this.totalDirectInflightBytes - freed + sizeBytes >
+      CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL
+    ) {
+      return { refusal: 'Global buffered-byte capacity exceeded', scope: 'global' };
+    }
+    return null;
   }
 
   private markHanded(entry: BufferedMessage): void {
@@ -885,7 +950,7 @@ class ChannelManager {
       0,
       this.totalDirectInflightBytes - reservation.sizeBytes
     );
-    this.releaseIpBytes(reservation.sourceIp, reservation.sizeBytes);
+    if (reservation.sizeBytes > 0) this.releaseIpBytes(reservation.sourceIp, reservation.sizeBytes);
   }
 
   /**
@@ -1073,7 +1138,7 @@ class ChannelManager {
       activeChannels: this.channels.size,
       totalParticipants,
       totalBufferedMessages: totalBuffered,
-      totalBufferedBytes: this.totalBufferedBytes,
+      totalBufferedBytes: Math.max(0, this.totalBufferedBytes - this.handedBytes),
       totalDirectInflightBytes: this.totalDirectInflightBytes,
       totalHandedEntries: this.handedGlobal.size,
       totalHandedBytes: this.handedBytes,

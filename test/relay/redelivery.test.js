@@ -64,7 +64,10 @@ function connect(port) {
       reconnection: false,
       timeout: 2000,
     });
-    socket.on('connect', () => resolve(socket));
+    socket.on('connect', () => {
+      socket.relayId = socket.id;
+      resolve(socket);
+    });
     socket.on('connect_error', (err) => reject(err));
   });
 }
@@ -119,11 +122,13 @@ function disconnect(socket) {
 }
 
 /** Wait until the relay no longer lists a socket as connected. */
-async function waitForRelayToDrop(relay, socketId) {
-  for (let i = 0; i < 100 && relay.io.sockets.sockets.has(socketId); i += 1) {
+async function waitForRelayToDrop(relay, clientSocket) {
+  const id = clientSocket.relayId;
+  expect(id).to.be.a('string');
+  for (let i = 0; i < 100 && relay.io.sockets.sockets.has(id); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  expect(relay.io.sockets.sockets.has(socketId)).to.equal(false);
+  expect(relay.io.sockets.sockets.has(id)).to.equal(false);
 }
 
 const tick = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -260,8 +265,13 @@ describe('Relay redelivery', function () {
         await sendMessage(dapp, 'neg-off', 'ciphertext');
         expect(await received).to.deep.equal(payloadOf('neg-off', 'ciphertext'));
 
-        const reply = await deliveryAck(wallet, { channelId: 'neg-off', epoch: 'x', through: 1 });
-        expect(reply).to.deep.equal({ success: false });
+        // With the switch off the event gets no reply at all, as on a relay without the handler.
+        let replied = false;
+        wallet.emit('delivery_ack', { channelId: 'neg-off', epoch: 'x', through: 1 }, () => {
+          replied = true;
+        });
+        await tick(200);
+        expect(replied).to.equal(false);
         expect(relay.channelManager.getStats().totalHandedEntries).to.equal(0);
       } finally {
         await disconnect(dapp);
@@ -383,7 +393,9 @@ describe('Relay redelivery', function () {
         let stats = relay.channelManager.getStats();
         expect(stats.totalHandedEntries).to.equal(3);
         expect(stats.totalBufferedMessages).to.equal(0);
-        expect(stats.totalBufferedBytes).to.be.greaterThan(0);
+        // Buffered stats count pending entries only; handed bytes have their own field.
+        expect(stats.totalBufferedBytes).to.equal(0);
+        expect(stats.totalHandedBytes).to.be.greaterThan(0);
         expect(await gauge(metrics.handedEntries)).to.equal(3);
         expect(await gauge(metrics.handedBytes)).to.equal(stats.totalHandedBytes);
 
@@ -459,7 +471,7 @@ describe('Relay redelivery', function () {
           expect((await sendMessage(dapp, 'lost-writes', text)).success).to.equal(true);
         }
         await disconnect(wallet);
-        await waitForRelayToDrop(relay, wallet.id);
+        await waitForRelayToDrop(relay, wallet);
 
         const rejoin = await joinChannel(replacement, 'lost-writes', 'wallet', {
           v: 1,
@@ -508,7 +520,7 @@ describe('Relay redelivery', function () {
         await tick();
         expect(atWallet).to.have.length(2);
         await disconnect(wallet);
-        await waitForRelayToDrop(relay, wallet.id);
+        await waitForRelayToDrop(relay, wallet);
 
         // The confirmation was lost; the claim says 1 was processed.
         const rejoin = await joinChannel(replacement, 'claim-last', 'wallet', {
@@ -618,7 +630,7 @@ describe('Relay redelivery', function () {
       }
     });
 
-    it('accepts a claim ahead of the relay and numbers after it', () => {
+    it('treats a claim ahead of the relay as invalid: a legacy join, next unchanged', () => {
       const cm = new ChannelManager();
       try {
         const first = cm.join('epoch-ahead', 'w', 'wallet', undefined, undefined, {
@@ -629,23 +641,37 @@ describe('Relay redelivery', function () {
         cm.leave('w', 'epoch-ahead');
         cm.join('epoch-ahead', 'd', 'dapp', TEST_DAPP_PK);
         cm.routeMessage('epoch-ahead', 'd', payloadOf('epoch-ahead', 'old'), 'a');
+        const direction = cm.channels.get('epoch-ahead').directions.wallet;
+        expect(direction.next).to.equal(2);
 
-        const ahead = cm.join('epoch-ahead', 'w2', 'wallet', undefined, undefined, {
+        for (const last of [2, 7, 2 ** 48]) {
+          const ahead = cm.join('epoch-ahead', 'w2', 'wallet', undefined, undefined, {
+            epoch,
+            last,
+          });
+          expect('redelivery' in ahead, `last ${last}`).to.equal(false);
+          expect(direction.next).to.equal(2);
+          expect(direction.capable).to.equal(false);
+          cm.leave('w2', 'epoch-ahead');
+          if (last === 2) {
+            // The legacy join returned the pending entry in plain form.
+            expect(ahead.bufferedMessages).to.deep.equal([payloadOf('epoch-ahead', 'old')]);
+          }
+        }
+
+        // The next honest join is capable again and numbering continues.
+        const honest = cm.join('epoch-ahead', 'w3', 'wallet', undefined, undefined, {
           epoch,
-          last: 7,
+          last: 1,
         });
-        expect(ahead.redelivery.through).to.equal(7);
-        expect(ahead.bufferedMessages).to.deep.equal([]);
-        expect(cm.getStats().totalHandedEntries).to.equal(0);
-        expect(cm.getStats().totalBufferedBytes).to.equal(0);
-
-        cm.leave('w2', 'epoch-ahead');
+        expect(honest.redelivery).to.deep.equal({ v: 1, epoch, through: 1 });
+        cm.leave('w3', 'epoch-ahead');
         cm.routeMessage('epoch-ahead', 'd', payloadOf('epoch-ahead', 'new'), 'a');
-        const after = cm.join('epoch-ahead', 'w3', 'wallet', undefined, undefined, {
+        const after = cm.join('epoch-ahead', 'w4', 'wallet', undefined, undefined, {
           epoch,
-          last: 7,
+          last: 1,
         });
-        expect(after.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([8]);
+        expect(after.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([2]);
       } finally {
         cm.destroy();
       }
@@ -779,7 +805,7 @@ describe('Relay redelivery', function () {
         await sendMessage(dapp, 'legacy-after', 'one'); // handed to the dead socket
         await sendMessage(dapp, 'legacy-after', 'two'); // pending
         await disconnect(wallet);
-        await waitForRelayToDrop(relay, wallet.id);
+        await waitForRelayToDrop(relay, wallet);
 
         const ack = await joinChannel(legacy, 'legacy-after', 'wallet');
         expect('redelivery' in ack).to.equal(false);
@@ -790,7 +816,7 @@ describe('Relay redelivery', function () {
 
         // Returning to redelivery starts after what the legacy join consumed.
         await disconnect(legacy);
-        await waitForRelayToDrop(relay, legacy.id);
+        await waitForRelayToDrop(relay, legacy);
         const rejoin = await joinChannel(later, 'legacy-after', 'wallet', {
           v: 1,
           epoch,
@@ -1053,7 +1079,7 @@ describe('Relay redelivery', function () {
         const epoch = ack.redelivery.epoch;
         const reply = await sendMessage(dapp, 'r9-capable', 'one');
         expect(reply).to.deep.equal({ success: true, buffered: true });
-        await waitForRelayToDrop(relay, wallet.id);
+        await waitForRelayToDrop(relay, wallet);
 
         const rejoin = await joinChannel(replacement, 'r9-capable', 'wallet', {
           v: 1,
@@ -1078,7 +1104,7 @@ describe('Relay redelivery', function () {
           success: false,
           error: 'Counterparty transport unavailable',
         });
-        await waitForRelayToDrop(relay, wallet.id);
+        await waitForRelayToDrop(relay, wallet);
         expect(relay.channelManager.getStats().totalHandedEntries).to.equal(0);
       } finally {
         await disconnect(dapp);
@@ -1177,6 +1203,297 @@ describe('Relay redelivery', function () {
         await disconnect(wallet);
         relay.cleanup();
       }
+    });
+  });
+
+  // ── Review round ─────────────────────────────────────────────────────
+
+  describe('review fixes', () => {
+    const claim = { epoch: null, last: 0 };
+    const wireClaim = { v: 1, epoch: null, last: 0 };
+    const size = Buffer.byteLength(JSON.stringify(payloadOf('review', 'x'.repeat(40))));
+    const msg = payloadOf('review', 'x'.repeat(40));
+
+    /** Every per-address map and counter is empty. */
+    function expectClean(cm, label) {
+      expect(cm.bufferedBytesByIp.size, `${label}: bufferedBytesByIp`).to.equal(0);
+      expect(cm.handedByIp.size, `${label}: handedByIp`).to.equal(0);
+      expect(cm.handedGlobal.size, `${label}: handedGlobal`).to.equal(0);
+      expect(cm.directDeliveries.size, `${label}: reservations`).to.equal(0);
+      expect(cm.totalBufferedBytes, `${label}: total bytes`).to.equal(0);
+      const stats = cm.getStats();
+      expect(stats.totalHandedEntries, label).to.equal(0);
+      expect(stats.totalHandedBytes, label).to.equal(0);
+      expect(stats.totalBufferedMessages, label).to.equal(0);
+      expect(stats.totalBufferedBytes, label).to.equal(0);
+      expect(stats.totalDirectInflightBytes, label).to.equal(0);
+    }
+
+    it('keeps a frame of the new channel behind nothing after a channel switch', async () => {
+      const relay = await startRelay();
+      const dappX = await connect(relay.port);
+      const dappY = await connect(relay.port);
+      const wallet = await connect(relay.port);
+      try {
+        await joinChannel(dappX, 'sw-x', 'dapp');
+        await joinChannel(dappY, 'sw-y', 'dapp');
+        await joinChannel(wallet, 'sw-x', 'wallet', wireClaim);
+        await tick();
+        const hole = blackhole(relay, wallet);
+        await sendMessage(dappX, 'sw-x', 'lost in x'); // in flight to the old channel's reservation
+        hole.restore();
+
+        const ack = await joinChannel(wallet, 'sw-y', 'wallet', wireClaim);
+        const epoch = ack.redelivery.epoch;
+        const atWallet = record(wallet);
+        await sendMessage(dappY, 'sw-y', 'first', 'dapp');
+        await sendMessage(dappY, 'sw-y', 'second', 'dapp');
+        await tick(250);
+        expect(atWallet.map((m) => [m.message, m.deliveryNumber])).to.deep.equal([
+          ['first', 1],
+          ['second', 2],
+        ]);
+        expect(await deliveryAck(wallet, { channelId: 'sw-y', epoch, through: 2 })).to.deep.equal({
+          success: true,
+        });
+        expect(relay.channelManager.channels.get('sw-y').messageBuffer).to.have.length(0);
+      } finally {
+        await disconnect(dappX);
+        await disconnect(dappY);
+        await disconnect(wallet);
+        relay.cleanup();
+      }
+    });
+
+    it('never takes the direct path past a pending entry', () => {
+      let allow = false;
+      const cm = new ChannelManager({ canSocketReceive: () => allow });
+      try {
+        cm.join('overtake', 'w', 'wallet', undefined, undefined, claim);
+        cm.join('overtake', 'd', 'dapp', TEST_DAPP_PK);
+        expect(cm.routeMessage('overtake', 'd', msg, 'a').buffered).to.equal(true); // pending 1
+        allow = true;
+        const second = cm.routeMessage('overtake', 'd', msg, 'a');
+        expect(second.targetSocketId).to.equal(undefined);
+        expect(second.buffered).to.equal(true);
+        expect(cm.getStats().totalBufferedMessages).to.equal(2);
+      } finally {
+        cm.destroy();
+      }
+    });
+
+    it('releases only handed entries on a confirmation and reports the pending one kept', async () => {
+      const relay = await startRelay();
+      const dapp = await connect(relay.port);
+      const wallet = await connect(relay.port);
+      try {
+        await joinChannel(dapp, 'conf-pending', 'dapp');
+        const ack = await joinChannel(wallet, 'conf-pending', 'wallet', wireClaim);
+        const epoch = ack.redelivery.epoch;
+        const cm = relay.channelManager;
+        // Route through the manager so the socket handler's backpressure rule stays out of it.
+        cm.canSocketReceive = () => false;
+        cm.routeMessage('conf-pending', dapp.relayId, msg, 'a');
+        cm.routeMessage('conf-pending', dapp.relayId, msg, 'a');
+        // Entry 2 is handed (as a direct write would), entry 1 stays pending.
+        const channel = cm.channels.get('conf-pending');
+        cm.markHanded(channel.messageBuffer[1]);
+        channel.directions.wallet.handed = 2;
+        const kept = async () =>
+          (await metrics.deliveryAcks.get()).values.find((x) => x.labels.result === 'pending_kept')
+            ?.value ?? 0;
+        const before = await kept();
+
+        expect(
+          await deliveryAck(wallet, { channelId: 'conf-pending', epoch, through: 2 })
+        ).to.deep.equal({ success: true });
+        expect(channel.messageBuffer.map((m) => m.number)).to.deep.equal([1]);
+        expect(await kept()).to.equal(before + 1);
+
+        // Entry 1 is still delivered at the next join.
+        cm.leave(wallet.relayId, 'conf-pending');
+        const again = cm.join('conf-pending', 'w-later', 'wallet', undefined, undefined, {
+          epoch,
+          last: 0,
+        });
+        expect(again.bufferedMessages.map((m) => m.deliveryNumber)).to.deep.equal([1]);
+      } finally {
+        await disconnect(dapp);
+        await disconnect(wallet);
+        relay.cleanup();
+      }
+    });
+
+    it('disconnects the socket and counts it when the old room cannot be left', async () => {
+      const relay = await startRelay();
+      const dapp = await connect(relay.port);
+      const wallet = await connect(relay.port);
+      try {
+        await joinChannel(dapp, 'leave-b', 'dapp');
+        await joinChannel(wallet, 'leave-a', 'wallet');
+        relay.io.sockets.sockets.get(wallet.id).leave = () => Promise.reject(new Error('boom'));
+        const count = async () => (await metrics.roomLeaveFailures.get()).values[0].value;
+        const before = await count();
+        const gone = waitForEvent(wallet, 'disconnect');
+        const ack = await joinChannel(wallet, 'leave-b', 'wallet');
+        expect(ack.success).to.equal(true);
+        await gone;
+        expect(await count()).to.equal(before + 1);
+      } finally {
+        await disconnect(dapp);
+        relay.cleanup();
+      }
+    });
+
+    describe('accounting is empty after every release path', () => {
+      function capableWithTarget(cm, id, allow = true) {
+        const join = cm.join(id, 'w', 'wallet', undefined, undefined, claim);
+        cm.join(id, 'd', 'dapp', TEST_DAPP_PK);
+        return { epoch: join.redelivery.epoch, allow };
+      }
+
+      it('confirmation', async () => {
+        const relay = await startRelay();
+        const dapp = await connect(relay.port);
+        const wallet = await connect(relay.port);
+        try {
+          await joinChannel(dapp, 'clean-ack', 'dapp');
+          const ack = await joinChannel(wallet, 'clean-ack', 'wallet', wireClaim);
+          await sendMessage(dapp, 'clean-ack', 'one');
+          await sendMessage(dapp, 'clean-ack', 'two');
+          await tick();
+          expect(relay.channelManager.handedByIp.size).to.equal(1);
+          await deliveryAck(wallet, {
+            channelId: 'clean-ack',
+            epoch: ack.redelivery.epoch,
+            through: 2,
+          });
+          expectClean(relay.channelManager, 'confirmation');
+        } finally {
+          await disconnect(dapp);
+          await disconnect(wallet);
+          relay.cleanup();
+        }
+      });
+
+      it('count eviction and a claim that confirms the rest', () => {
+        const cm = new ChannelManager();
+        try {
+          const { epoch } = capableWithTarget(cm, 'clean-count');
+          cm.leave('w', 'clean-count');
+          for (let i = 0; i < 51; i += 1) cm.routeMessage('clean-count', 'd', msg, 'a');
+          // The evicted entry released its bytes: exactly 50 are accounted.
+          expect(cm.bufferedBytesByIp.get('a')).to.equal(50 * size);
+          expect(cm.getStats().totalBufferedMessages).to.equal(50);
+          cm.join('clean-count', 'w2', 'wallet', undefined, undefined, { epoch, last: 51 });
+          expectClean(cm, 'count eviction');
+        } finally {
+          cm.destroy();
+        }
+      });
+
+      it('expiry', () => {
+        const cm = new ChannelManager({ canSocketReceive: () => true });
+        const clock = sinon.useFakeTimers({ toFake: ['Date'] });
+        try {
+          capableWithTarget(cm, 'clean-expiry');
+          cm.routeMessage('clean-expiry', 'd', msg, 'a'); // handed, in flight
+          cm.releaseDirectDelivery('w');
+          clock.tick(5 * 60 * 1000 + 1);
+          cm.cleanup();
+          expectClean(cm, 'expiry');
+        } finally {
+          clock.restore();
+          cm.destroy();
+        }
+      });
+
+      it('legacy join after a capable one', () => {
+        const cm = new ChannelManager({ canSocketReceive: () => true });
+        try {
+          capableWithTarget(cm, 'clean-legacy');
+          cm.routeMessage('clean-legacy', 'd', msg, 'a'); // handed
+          cm.routeMessage('clean-legacy', 'd', msg, 'a'); // pending behind it
+          cm.leave('w', 'clean-legacy');
+          cm.releaseDirectDelivery('w');
+          const legacy = cm.join('clean-legacy', 'w2', 'wallet');
+          expect(legacy.bufferedMessages).to.have.length(1);
+          expectClean(cm, 'legacy join');
+        } finally {
+          cm.destroy();
+        }
+      });
+
+      it('close_channel', () => {
+        const cm = new ChannelManager({ canSocketReceive: () => true });
+        try {
+          capableWithTarget(cm, 'clean-close');
+          cm.routeMessage('clean-close', 'd', msg, 'a');
+          cm.routeMessage('clean-close', 'd', msg, 'a');
+          cm.releaseDirectDelivery('w');
+          cm.close('clean-close');
+          expectClean(cm, 'close');
+        } finally {
+          clearInterval(cm.cleanupTimer);
+          cm.destroy();
+        }
+      });
+
+      it('budget release', () => {
+        withBudgets(
+          {
+            RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL: size * 2,
+            RELAY_MAX_BUFFERED_BYTES_PER_IP: size * 2,
+            RELAY_MAX_BUFFERED_BYTES_GLOBAL: size * 2,
+          },
+          () => {
+            const cm = new ChannelManager({ canSocketReceive: () => true });
+            try {
+              capableWithTarget(cm, 'clean-budget');
+              cm.routeMessage('clean-budget', 'd', msg, 'a');
+              cm.releaseDirectDelivery('w');
+              cm.routeMessage('clean-budget', 'd', msg, 'a'); // handed, in flight
+              cm.routeMessage('clean-budget', 'd', msg, 'a'); // releases entry 1
+              expect(cm.bufferedBytesByIp.get('a')).to.equal(2 * size);
+              expect(cm.handedByIp.get('a').size).to.equal(1);
+              cm.close('clean-budget');
+              cm.releaseDirectDelivery('w');
+              expectClean(cm, 'budget release');
+            } finally {
+              clearInterval(cm.cleanupTimer);
+              cm.destroy();
+            }
+          }
+        );
+      });
+
+      it('disconnect of a socket with a frame in flight', async () => {
+        const relay = await startRelay();
+        const dapp = await connect(relay.port);
+        const wallet = await connect(relay.port);
+        const legacy = await connect(relay.port);
+        try {
+          await joinChannel(dapp, 'clean-drop', 'dapp');
+          await joinChannel(wallet, 'clean-drop', 'wallet', wireClaim);
+          await tick();
+          blackhole(relay, wallet);
+          await sendMessage(dapp, 'clean-drop', 'lost');
+          await disconnect(wallet);
+          await waitForRelayToDrop(relay, wallet);
+          const cm = relay.channelManager;
+          // The reservation is gone; the retained entry is still accounted exactly once.
+          expect(cm.directDeliveries.size).to.equal(0);
+          expect(cm.totalDirectInflightBytes).to.equal(0);
+          expect(cm.handedGlobal.size).to.equal(1);
+          expect(cm.bufferedBytesByIp.size).to.equal(1);
+          await joinChannel(legacy, 'clean-drop', 'wallet');
+          expectClean(cm, 'disconnect');
+        } finally {
+          await disconnect(dapp);
+          await disconnect(legacy);
+          relay.cleanup();
+        }
+      });
     });
   });
 });

@@ -102,6 +102,12 @@ export const evictedEntries = new Counter({
   registers: [register],
 });
 
+export const roomLeaveFailures = new Counter({
+  name: 'relay_room_leave_failures_total',
+  help: 'Room leaves that failed after a channel switch (the socket is disconnected)',
+  registers: [register],
+});
+
 export const redeliveryJoins = new Counter({
   name: 'relay_redelivery_joins_total',
   help: 'Successful joins by redelivery mode',
