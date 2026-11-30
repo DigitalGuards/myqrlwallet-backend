@@ -220,7 +220,7 @@ interface DirectDeliveryReservation {
   channel: Channel;
   sourceIp: string;
   sizeBytes: number;
-  /** Set for a capable receiver, whose frame is kept as an entry instead of reserved bytes. */
+  /** Set for a capable receiver, whose frame is kept as an entry and holds no reserved bytes. */
   entry?: BufferedMessage;
 }
 
