@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 /**
- * QIP-55 checksum casing (mirrors zondscan backendAPI/qrladdress/address.go):
+ * QIP-55 checksum casing (mirrors ShorScan backendAPI/qrladdress/address.go):
  * SHAKE-256 over the ASCII lowercase hex body, one nibble per character;
  * a hex letter is uppercase exactly when its nibble is >= 8.
  */

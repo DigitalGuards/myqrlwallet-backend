@@ -221,7 +221,7 @@ The required `network` field accepts `dev`, `testnet`, or `mainnet`. A missing o
 invalid network returns 400. Configure fixed explorer origins using
 `TX_HISTORY_ORIGIN_DEV`, `TX_HISTORY_ORIGIN_TESTNET`, and
 `TX_HISTORY_ORIGIN_MAINNET`; requests cannot select a destination URL. Testnet
-defaults to `https://zondscan.com`. Dev and mainnet are unconfigured by default,
+defaults to `https://shorscan.com`. Dev and mainnet are unconfigured by default,
 and any unconfigured network returns 501 with `HISTORY_UNAVAILABLE`. A blank
 origin disables history for that network. Origins must be credential-free HTTPS
 origins, with HTTP allowed only for explicit loopback origins. History requests
