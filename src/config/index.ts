@@ -400,7 +400,7 @@ export const CONFIG: AppConfig = {
 
   TX_HISTORY_ORIGINS: {
     dev: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_DEV, null),
-    testnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET, 'https://zondscan.com'),
+    testnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET, 'https://shorscan.com'),
     mainnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_MAINNET, null),
   },
 

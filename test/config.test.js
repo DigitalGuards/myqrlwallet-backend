@@ -749,7 +749,7 @@ describe('Dormant mainnet configuration', () => {
         {
           ...mainnetPinEnv,
           RPC_ENDPOINTS_MAINNET: 'http://mainnet.example:8545',
-          TX_HISTORY_ORIGIN_MAINNET: 'https://zondscan.com',
+          TX_HISTORY_ORIGIN_MAINNET: 'https://shorscan.com',
         },
       ]) {
         const child = loadHistory(env);
