@@ -41,6 +41,18 @@ export const directInflightBytes = new Gauge({
   registers: [register],
 });
 
+export const handedEntries = new Gauge({
+  name: 'relay_handed_entries',
+  help: 'Entries handed to a receiver and retained until it confirms them',
+  registers: [register],
+});
+
+export const handedBytes = new Gauge({
+  name: 'relay_handed_bytes',
+  help: 'Payload bytes of handed entries awaiting receiver confirmation',
+  registers: [register],
+});
+
 // --- Counters (cumulative) ---
 
 export const messagesRouted = new Counter({
@@ -67,6 +79,39 @@ export const channelJoins = new Counter({
   name: 'relay_channel_joins_total',
   help: 'Total channel join operations',
   labelNames: ['status'],
+  registers: [register],
+});
+
+export const redeliveredEntries = new Counter({
+  name: 'relay_redelivered_entries_total',
+  help: 'Entries listed again to a rejoining receiver after an earlier hand-over',
+  registers: [register],
+});
+
+export const deliveryAcks = new Counter({
+  name: 'relay_delivery_acks_total',
+  help: 'delivery_ack events by result',
+  labelNames: ['result'],
+  registers: [register],
+});
+
+export const evictedEntries = new Counter({
+  name: 'relay_evicted_entries_total',
+  help: 'Entries dropped without confirmation, by reason and state',
+  labelNames: ['reason', 'state'],
+  registers: [register],
+});
+
+export const roomLeaveFailures = new Counter({
+  name: 'relay_room_leave_failures_total',
+  help: 'Room leaves that failed after a channel switch (the socket is disconnected)',
+  registers: [register],
+});
+
+export const redeliveryJoins = new Counter({
+  name: 'relay_redelivery_joins_total',
+  help: 'Successful joins by redelivery mode',
+  labelNames: ['mode'],
   registers: [register],
 });
 

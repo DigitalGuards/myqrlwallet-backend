@@ -4,6 +4,9 @@
  */
 
 import { CONFIG } from '../config/index.js';
+import { randomEpoch } from '../crypto/primitives.js';
+import { isRecord } from '../utils/guards.js';
+import * as metrics from './metrics.js';
 
 const CHANNEL_TTL_MS = 30 * 60 * 1000; // 30 minutes inactivity
 const MAX_PARTICIPANTS = 2;
@@ -49,17 +52,101 @@ export interface RelayPayload {
   seq?: number;
 }
 
+/** Largest receiver claim the relay accepts (numbers stay far below 2^53). */
+export const MAX_CLAIM_NUMBER = 2 ** 48;
+const EPOCH_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidEpoch(value: unknown): value is string {
+  return typeof value === 'string' && EPOCH_PATTERN.test(value);
+}
+
+/** Redelivery state a receiver sends with its join (`redelivery` field, v1). */
+export interface RedeliveryClaim {
+  epoch: string | null;
+  last: number;
+}
+
+/** Epoch and number the relay stamps on an envelope for a capable receiver. */
+export interface DeliveryStamp {
+  epoch: string;
+  number: number;
+}
+
+/** Join acknowledgement field that tells a receiver redelivery is active. */
+export interface RedeliveryAck {
+  v: 1;
+  epoch: string;
+  through: number;
+}
+
+export type DeliveryEnvelope = RelayPayload & { deliveryEpoch: string; deliveryNumber: number };
+
+/**
+ * Narrow the untrusted `redelivery` join field. Returns null for anything
+ * that is not a valid v1 claim, which the relay then treats as a legacy join.
+ */
+export function parseRedeliveryClaim(value: unknown): RedeliveryClaim | null {
+  if (!isRecord(value) || value.v !== 1) return null;
+  const { epoch, last } = value;
+  if (epoch !== null && !isValidEpoch(epoch)) return null;
+  if (typeof last !== 'number' || !Number.isSafeInteger(last) || last < 0) return null;
+  if (last > MAX_CLAIM_NUMBER) return null;
+  return { epoch, last };
+}
+
+/** Build the numbered envelope for a capable receiver without touching the stored payload. */
+export function toDeliveryEnvelope(data: RelayPayload, stamp: DeliveryStamp): DeliveryEnvelope {
+  return { ...data, deliveryEpoch: stamp.epoch, deliveryNumber: stamp.number };
+}
+
+/** One accepted message kept by the relay (pending, or handed and awaiting confirmation). */
 interface BufferedMessage {
   data: RelayPayload;
   targetClientType: ClientType;
   timestamp: number;
   sizeBytes: number;
   sourceIp: string;
+  channel: Channel;
+  /** Per-direction delivery number, assigned when the relay accepted the message. */
+  number: number;
+  /** Written or returned at least once. Only entries for a capable receiver stay in this state. */
+  handed: boolean;
+  /**
+   * The entry backs the live reservation of its target: its frame may still be
+   * in the transport. It counts as in-flight, so no budget shortage releases it.
+   */
+  inflight: boolean;
 }
+
+/** Redelivery bookkeeping for one direction (named by its receiver role). */
+interface Direction {
+  next: number;
+  handed: number;
+  acked: number;
+  capable: boolean;
+}
+
+/** The oldest handed entry that does not back a live reservation. */
+function firstReleasable(
+  entries: ReadonlySet<BufferedMessage> | undefined
+): BufferedMessage | undefined {
+  if (!entries) return undefined;
+  for (const entry of entries) {
+    if (!entry.inflight) return entry;
+  }
+  return undefined;
+}
+
+function newDirection(): Direction {
+  return { next: 1, handed: 0, acked: 0, capable: false };
+}
+
+type EvictionReason = 'count' | 'age' | 'budget' | 'join' | 'close';
 
 interface Channel {
   participants: Map<string, Participant>;
   lastActivity: number;
+  /** Accepted messages for both directions in acceptance order (pending and handed). */
   messageBuffer: BufferedMessage[];
   bufferedBytes: number;
   directInflightBytes: number;
@@ -73,6 +160,10 @@ interface Channel {
   terminatedAt: number;
   /** Normalized address of the client whose join created the channel. */
   creatorIp: string | null;
+  /** Redelivery epoch: fixed for the life of this record. */
+  epoch: string;
+  /** Per-direction numbering and confirmation state, keyed by receiver role. */
+  directions: Record<ClientType, Direction>;
 }
 
 export interface JoinSuccess {
@@ -81,6 +172,8 @@ export interface JoinSuccess {
   channelPublicKey: string | null;
   participants: ClientType[];
   terminated: boolean;
+  /** Present only when the join carried a valid `redelivery` claim and the switch is on. */
+  redelivery?: RedeliveryAck;
 }
 
 export interface JoinFailure {
@@ -95,6 +188,15 @@ export interface RouteResult {
   backpressuredSocketId?: string;
   buffered: boolean;
   error?: string;
+  /** Set for a direct delivery to a receiver that negotiated redelivery. */
+  delivery?: DeliveryStamp;
+  targetClientType?: ClientType;
+}
+
+/** A buffered message promoted into the live reservation. */
+export interface AdvancedDelivery {
+  data: RelayPayload;
+  delivery?: DeliveryStamp;
 }
 
 export interface ChannelStats {
@@ -103,6 +205,8 @@ export interface ChannelStats {
   totalBufferedMessages: number;
   totalBufferedBytes: number;
   totalDirectInflightBytes: number;
+  totalHandedEntries: number;
+  totalHandedBytes: number;
 }
 
 export interface ChannelManagerOptions {
@@ -116,6 +220,8 @@ interface DirectDeliveryReservation {
   channel: Channel;
   sourceIp: string;
   sizeBytes: number;
+  /** Set for a capable receiver, whose frame is kept as an entry and holds no reserved bytes. */
+  entry?: BufferedMessage;
 }
 
 class ChannelManager {
@@ -130,6 +236,10 @@ class ChannelManager {
   directDeliveries = new Map<string, DirectDeliveryReservation>();
   /** Combined buffered plus live-egress bytes retained on behalf of each IP. */
   bufferedBytesByIp = new Map<string, number>();
+  /** Handed entries (kept until the receiver confirms), oldest hand-over first. */
+  private handedGlobal = new Set<BufferedMessage>();
+  private handedByIp = new Map<string, Set<BufferedMessage>>();
+  private handedBytes = 0;
   private cleanupTimer: NodeJS.Timeout | null;
 
   constructor(options: ChannelManagerOptions = {}) {
@@ -162,7 +272,8 @@ class ChannelManager {
     socketId: string,
     clientType: ClientType,
     publicKeyBase64?: string,
-    creatorIp?: string
+    creatorIp?: string,
+    redelivery?: RedeliveryClaim | null
   ): JoinResult {
     let canonicalPublicKey: string | undefined;
     if (
@@ -220,6 +331,8 @@ class ChannelManager {
         terminated: false,
         terminatedAt: 0,
         creatorIp: creatorIp ?? null,
+        epoch: randomEpoch(),
+        directions: { dapp: newDirection(), wallet: newDirection() },
       };
       this.channels.set(channelId, channel);
     }
@@ -285,18 +398,23 @@ class ChannelManager {
     channel.participants.set(socketId, { clientType, joinedAt: Date.now() });
     channel.lastActivity = Date.now();
 
-    // Deliver buffered messages for this client type
-    const buffered: BufferedMessage[] = [];
-    const newBuffer: BufferedMessage[] = [];
-    for (const msg of channel.messageBuffer) {
-      if (msg.targetClientType === clientType) {
-        buffered.push(msg);
-        this.releaseBufferedBytes(channel, msg);
-      } else {
-        newBuffer.push(msg);
-      }
+    // Deliver buffered messages for this client type. A receiver that sent no
+    // valid `redelivery` claim gets the plain list and nothing stays behind
+    // (R6). A receiver that did gets every retained entry above its confirmed
+    // position, numbered, and the entries stay until it confirms them (R5).
+    const direction = channel.directions[clientType];
+    let buffered: unknown[];
+    let redeliveryAck: RedeliveryAck | undefined;
+    // A claim for this record's epoch that is above the highest number the
+    // relay has issued for the direction cannot come from an honest receiver.
+    // It is treated as invalid, so the join is a legacy join.
+    const claimAhead = redelivery?.epoch === channel.epoch && redelivery.last > direction.next - 1;
+    if (redelivery && !claimAhead) {
+      redeliveryAck = this.joinCapable(channel, clientType, direction, redelivery);
+      buffered = this.listAboveAcked(channel, clientType, direction);
+    } else {
+      buffered = this.joinLegacy(channel, clientType, direction);
     }
-    channel.messageBuffer = newBuffer;
 
     // Roster of the OTHER participants' client types, so a (re)joining peer
     // can immediately tell whether its counterparty is present rather than
@@ -310,11 +428,126 @@ class ChannelManager {
 
     return {
       success: true,
-      bufferedMessages: buffered.map((msg) => msg.data),
+      bufferedMessages: buffered,
       channelPublicKey: channel.publicKey,
       participants: counterpartyTypes,
       terminated: channel.terminated,
+      ...(redeliveryAck ? { redelivery: redeliveryAck } : {}),
     };
+  }
+
+  /** R6: legacy join. Returns the pending entries in today's plain form and keeps nothing. */
+  private joinLegacy(channel: Channel, clientType: ClientType, direction: Direction): unknown[] {
+    direction.capable = false;
+    const returned: RelayPayload[] = [];
+    const kept: BufferedMessage[] = [];
+    for (const msg of channel.messageBuffer) {
+      if (msg.targetClientType !== clientType) {
+        kept.push(msg);
+      } else if (msg.handed) {
+        this.dropEntryAccounting(channel, msg, 'join');
+      } else {
+        returned.push(msg.data);
+        this.dropEntryAccounting(channel, msg);
+      }
+    }
+    channel.messageBuffer = kept;
+    direction.acked = direction.next - 1;
+    direction.handed = direction.next - 1;
+    return returned;
+  }
+
+  /** R5: apply the receiver's claim, then report where the relay stands. */
+  private joinCapable(
+    channel: Channel,
+    clientType: ClientType,
+    direction: Direction,
+    claim: RedeliveryClaim
+  ): RedeliveryAck {
+    direction.capable = true;
+    if (claim.epoch === channel.epoch) {
+      this.releaseUpTo(channel, clientType, claim.last);
+      direction.acked = Math.max(direction.acked, claim.last);
+      direction.handed = Math.max(direction.handed, claim.last);
+    }
+    return { v: 1, epoch: channel.epoch, through: direction.acked };
+  }
+
+  /** The numbered list for a capable join. Listed entries count as handed. */
+  private listAboveAcked(
+    channel: Channel,
+    clientType: ClientType,
+    direction: Direction
+  ): DeliveryEnvelope[] {
+    const listed: DeliveryEnvelope[] = [];
+    let redelivered = 0;
+    for (const msg of channel.messageBuffer) {
+      if (msg.targetClientType !== clientType) continue;
+      if (msg.handed && msg.number <= direction.acked) continue;
+      if (msg.handed) redelivered += 1;
+      else this.markHanded(msg);
+      direction.handed = Math.max(direction.handed, msg.number);
+      listed.push(toDeliveryEnvelope(msg.data, { epoch: channel.epoch, number: msg.number }));
+    }
+    if (redelivered > 0) metrics.redeliveredEntries.inc(redelivered);
+    return listed;
+  }
+
+  /** Release every entry of a direction with a number at or below `through`. */
+  private releaseUpTo(
+    channel: Channel,
+    clientType: ClientType,
+    through: number,
+    onlyHanded = false
+  ): void {
+    channel.messageBuffer = channel.messageBuffer.filter((msg) => {
+      if (msg.targetClientType !== clientType || msg.number > through) return true;
+      if (onlyHanded && !msg.handed) return true;
+      this.dropEntryAccounting(channel, msg);
+      return false;
+    });
+  }
+
+  /**
+   * R7: a receiver confirms everything up to `through`. Counts only from the
+   * socket holding the role, with redelivery negotiated, for this record's
+   * epoch, and for a number the relay has handed out and not yet confirmed.
+   */
+  confirm(
+    channelId: string,
+    socketId: string,
+    epoch: string,
+    through: number
+  ): 'accepted' | 'pending_kept' | 'ignored' {
+    const channel = this.channels.get(channelId);
+    if (!channel || channel.terminated) return 'ignored';
+    const participant = channel.participants.get(socketId);
+    if (!participant) return 'ignored';
+    const direction = channel.directions[participant.clientType];
+    if (!direction.capable || epoch !== channel.epoch) return 'ignored';
+    if (!(through > direction.acked && through <= direction.handed)) return 'ignored';
+    // Only handed entries are released. A pending entry at or below `through`
+    // was never sent and stays (the receiver's filter discards it if it is).
+    const pendingBelow = channel.messageBuffer.some(
+      (msg) =>
+        msg.targetClientType === participant.clientType && !msg.handed && msg.number <= through
+    );
+    this.releaseUpTo(channel, participant.clientType, through, true);
+    direction.acked = through;
+    return pendingBelow ? 'pending_kept' : 'accepted';
+  }
+
+  /**
+   * R9: a hand-off to a capable receiver failed. The entry goes back to
+   * pending so the next join lists it.
+   */
+  revertHandoff(channelId: string, targetClientType: ClientType, number: number): void {
+    const channel = this.channels.get(channelId);
+    if (!channel) return;
+    const entry = channel.messageBuffer.find(
+      (msg) => msg.targetClientType === targetClientType && msg.number === number
+    );
+    if (entry?.handed) this.unmarkHanded(entry);
   }
 
   private countLiveChannelsCreatedBy(ip: string): number {
@@ -352,9 +585,10 @@ class ChannelManager {
     // than holding it for TOMBSTONE_TTL_MS. The tombstone keeps only the
     // terminated flag + timestamps.
     for (const message of channel.messageBuffer) {
-      this.releaseBufferedBytes(channel, message);
+      this.dropEntryAccounting(channel, message, 'close');
     }
     channel.messageBuffer = [];
+    channel.directions = { dapp: newDirection(), wallet: newDirection() };
     channel.participants.clear();
     channel.seqNumbers.clear();
     channel.publicKey = null;
@@ -450,24 +684,62 @@ class ChannelManager {
       }
     }
 
-    if (targetSocketId && this.canSocketReceive(targetSocketId)) {
-      const sourceBytes = this.bufferedBytesByIp.get(sourceIp) ?? 0;
-      if (
-        !this.directDeliveries.has(targetSocketId) &&
-        channel.bufferedBytes + channel.directInflightBytes + sizeBytes <=
-          CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL &&
-        sourceBytes + sizeBytes <= CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP &&
-        this.totalBufferedBytes + this.totalDirectInflightBytes + sizeBytes <=
-          CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL
-      ) {
-        const reservation = { channel, sourceIp, sizeBytes };
-        this.directDeliveries.set(targetSocketId, reservation);
-        channel.directInflightBytes += sizeBytes;
-        this.totalDirectInflightBytes += sizeBytes;
-        this.retainIpBytes(sourceIp, sizeBytes);
-        if (data.seq !== undefined) channel.seqNumbers.set(senderSocketId, data.seq);
-        return { targetSocketId, buffered: false };
+    const otherClientType: ClientType = sender.clientType === 'dapp' ? 'wallet' : 'dapp';
+    const direction = channel.directions[otherClientType];
+    const capable = direction.capable;
+
+    if (
+      targetSocketId &&
+      this.canSocketReceive(targetSocketId) &&
+      !this.directDeliveries.has(targetSocketId) &&
+      !this.hasPending(channel, otherClientType) &&
+      this.admit(channel, sourceIp, sizeBytes, otherClientType, capable) === null
+    ) {
+      const number = direction.next++;
+      direction.handed = Math.max(direction.handed, number);
+      // A capable receiver's frame is kept as an entry (and counted once in the
+      // buffer budgets) until confirmed, so its reservation holds no bytes. A
+      // legacy receiver's frame is reserved exactly as before and forgotten.
+      let reservedBytes = sizeBytes;
+      let delivery: DeliveryStamp | undefined;
+      let reservedEntry: BufferedMessage | undefined;
+      if (capable) {
+        this.evictLowestIfFull(channel, otherClientType);
+        const entry: BufferedMessage = {
+          data,
+          targetClientType: otherClientType,
+          timestamp: Date.now(),
+          sizeBytes,
+          sourceIp,
+          channel,
+          number,
+          handed: false,
+          inflight: false,
+        };
+        channel.messageBuffer.push(entry);
+        this.retainBufferedBytes(channel, entry);
+        this.markHanded(entry);
+        entry.inflight = true;
+        reservedEntry = entry;
+        reservedBytes = 0;
+        delivery = { epoch: channel.epoch, number };
       }
+      const reservation: DirectDeliveryReservation = {
+        channel,
+        sourceIp,
+        sizeBytes: reservedBytes,
+        ...(reservedEntry ? { entry: reservedEntry } : {}),
+      };
+      this.directDeliveries.set(targetSocketId, reservation);
+      if (reservedBytes > 0) {
+        channel.directInflightBytes += reservedBytes;
+        this.totalDirectInflightBytes += reservedBytes;
+        this.retainIpBytes(sourceIp, reservedBytes);
+      }
+      if (data.seq !== undefined) channel.seqNumbers.set(senderSocketId, data.seq);
+      return delivery
+        ? { targetSocketId, buffered: false, delivery, targetClientType: otherClientType }
+        : { targetSocketId, buffered: false };
     }
 
     // Counterparty is absent or its transport cannot accept a bounded direct
@@ -476,47 +748,15 @@ class ChannelManager {
     // transport drain.
     const backpressuredSocketId = targetSocketId ?? undefined;
     const backpressureContext = backpressuredSocketId ? { backpressuredSocketId } : {};
-    const otherClientType: ClientType = sender.clientType === 'dapp' ? 'wallet' : 'dapp';
 
-    // Preserve the message-count cap by evicting the oldest entry, but account
-    // for that prospective removal before evaluating all byte budgets.
-    const oldest =
-      channel.messageBuffer.length >= MAX_BUFFERED_MESSAGES ? channel.messageBuffer[0] : undefined;
-    const oldestSize = oldest?.sizeBytes ?? 0;
-    const sourceBytes = this.bufferedBytesByIp.get(sourceIp) ?? 0;
-    const sourceOldestSize = oldest?.sourceIp === sourceIp ? oldestSize : 0;
-    const channelBytesAfter =
-      channel.bufferedBytes + channel.directInflightBytes - oldestSize + sizeBytes;
-    const sourceBytesAfter = sourceBytes - sourceOldestSize + sizeBytes;
-    const globalBytesAfter =
-      this.totalBufferedBytes + this.totalDirectInflightBytes - oldestSize + sizeBytes;
-
-    if (channelBytesAfter > CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL) {
-      return {
-        ...backpressureContext,
-        buffered: false,
-        error: 'Channel buffered-byte capacity exceeded',
-      };
-    }
-    if (sourceBytesAfter > CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP) {
-      return {
-        ...backpressureContext,
-        buffered: false,
-        error: 'Per-IP buffered-byte capacity exceeded',
-      };
-    }
-    if (globalBytesAfter > CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL) {
-      return {
-        ...backpressureContext,
-        buffered: false,
-        error: 'Global buffered-byte capacity exceeded',
-      };
+    const refusal = this.admit(channel, sourceIp, sizeBytes, otherClientType, true);
+    if (refusal !== null) {
+      return { ...backpressureContext, buffered: false, error: refusal };
     }
 
-    if (oldest) {
-      channel.messageBuffer.shift();
-      this.releaseBufferedBytes(channel, oldest);
-    }
+    // Preserve the per-direction message-count cap by evicting the lowest
+    // number (the budgets above already counted that removal).
+    this.evictLowestIfFull(channel, otherClientType);
 
     const bufferedMessage: BufferedMessage = {
       data,
@@ -524,6 +764,10 @@ class ChannelManager {
       timestamp: Date.now(),
       sizeBytes,
       sourceIp,
+      channel,
+      number: direction.next++,
+      handed: false,
+      inflight: false,
     };
     channel.messageBuffer.push(bufferedMessage);
     this.retainBufferedBytes(channel, bufferedMessage);
@@ -532,11 +776,168 @@ class ChannelManager {
     return { ...backpressureContext, buffered: true };
   }
 
+  /** True when a direction holds an entry that was never handed. A direct write must not overtake it. */
+  private hasPending(channel: Channel, role: ClientType): boolean {
+    return channel.messageBuffer.some((msg) => msg.targetClientType === role && !msg.handed);
+  }
+
+  /** The entry the count cap would evict for this direction, if it is full. */
+  private lowestIfFull(channel: Channel, role: ClientType): BufferedMessage | undefined {
+    let count = 0;
+    let lowest: BufferedMessage | undefined;
+    for (const msg of channel.messageBuffer) {
+      if (msg.targetClientType !== role) continue;
+      lowest ??= msg;
+      count += 1;
+    }
+    return count >= MAX_BUFFERED_MESSAGES ? lowest : undefined;
+  }
+
+  private evictLowestIfFull(channel: Channel, role: ClientType): void {
+    const lowest = this.lowestIfFull(channel, role);
+    if (!lowest) return;
+    channel.messageBuffer.splice(channel.messageBuffer.indexOf(lowest), 1);
+    this.dropEntryAccounting(channel, lowest, 'count');
+  }
+
+  /**
+   * Check the byte budgets for a message of `sizeBytes` and, before reporting a
+   * shortage, release handed entries (oldest first) within the scope of the
+   * budget that is short. `addsEntry` says whether the message will become a
+   * buffered entry, in which case the count cap's eviction is counted as a
+   * removal. Returns null when the message fits, else the refusal text.
+   */
+  private admit(
+    channel: Channel,
+    sourceIp: string,
+    sizeBytes: number,
+    role: ClientType,
+    addsEntry: boolean
+  ): string | null {
+    for (;;) {
+      const dirEvict = addsEntry ? this.lowestIfFull(channel, role) : undefined;
+      const credits = dirEvict ? [dirEvict] : [];
+      const short = this.shortage(channel, sourceIp, sizeBytes, credits);
+      if (!short) return null;
+
+      // 1. Release a handed entry (oldest first) within the short budget's scope.
+      //    The entry backing a live reservation is in flight and stays.
+      let victim: BufferedMessage | undefined;
+      if (short.scope === 'channel') {
+        victim = channel.messageBuffer.find((msg) => msg.handed && !msg.inflight);
+      } else if (short.scope === 'ip') {
+        victim = firstReleasable(this.handedByIp.get(sourceIp));
+      } else {
+        victim = firstReleasable(this.handedGlobal);
+      }
+      if (victim) {
+        victim.channel.messageBuffer.splice(victim.channel.messageBuffer.indexOf(victim), 1);
+        this.dropEntryAccounting(victim.channel, victim, 'budget');
+        continue;
+      }
+
+      // 2. The relay's older rule: a channel holding 50 or more entries in total
+      //    gives up its overall oldest entry, and that entry's bytes count as
+      //    freed. It applies only when that is enough to take the message.
+      if (addsEntry && channel.messageBuffer.length >= MAX_BUFFERED_MESSAGES) {
+        const oldest = channel.messageBuffer.find((msg) => !msg.inflight && msg !== dirEvict);
+        if (oldest && !this.shortage(channel, sourceIp, sizeBytes, [...credits, oldest])) {
+          channel.messageBuffer.splice(channel.messageBuffer.indexOf(oldest), 1);
+          this.dropEntryAccounting(channel, oldest, 'count');
+          return null;
+        }
+      }
+      return short.refusal;
+    }
+  }
+
+  /** The first byte budget the message would exceed, given entries about to be removed. */
+  private shortage(
+    channel: Channel,
+    sourceIp: string,
+    sizeBytes: number,
+    credits: BufferedMessage[]
+  ): { refusal: string; scope: 'channel' | 'ip' | 'global' } | null {
+    let freed = 0;
+    let sourceFreed = 0;
+    for (const entry of credits) {
+      freed += entry.sizeBytes;
+      if (entry.sourceIp === sourceIp) sourceFreed += entry.sizeBytes;
+    }
+    const sourceBytes = this.bufferedBytesByIp.get(sourceIp) ?? 0;
+    if (
+      channel.bufferedBytes + channel.directInflightBytes - freed + sizeBytes >
+      CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_CHANNEL
+    ) {
+      return { refusal: 'Channel buffered-byte capacity exceeded', scope: 'channel' };
+    }
+    if (sourceBytes - sourceFreed + sizeBytes > CONFIG.RELAY_MAX_BUFFERED_BYTES_PER_IP) {
+      return { refusal: 'Per-IP buffered-byte capacity exceeded', scope: 'ip' };
+    }
+    if (
+      this.totalBufferedBytes + this.totalDirectInflightBytes - freed + sizeBytes >
+      CONFIG.RELAY_MAX_BUFFERED_BYTES_GLOBAL
+    ) {
+      return { refusal: 'Global buffered-byte capacity exceeded', scope: 'global' };
+    }
+    return null;
+  }
+
+  private markHanded(entry: BufferedMessage): void {
+    if (entry.handed) return;
+    entry.handed = true;
+    this.handedGlobal.add(entry);
+    let perIp = this.handedByIp.get(entry.sourceIp);
+    if (!perIp) {
+      perIp = new Set<BufferedMessage>();
+      this.handedByIp.set(entry.sourceIp, perIp);
+    }
+    perIp.add(entry);
+    this.handedBytes += entry.sizeBytes;
+    this.refreshHandedGauges();
+  }
+
+  private unmarkHanded(entry: BufferedMessage): void {
+    if (!entry.handed) return;
+    entry.handed = false;
+    this.handedGlobal.delete(entry);
+    const perIp = this.handedByIp.get(entry.sourceIp);
+    if (perIp) {
+      perIp.delete(entry);
+      if (perIp.size === 0) this.handedByIp.delete(entry.sourceIp);
+    }
+    this.handedBytes = Math.max(0, this.handedBytes - entry.sizeBytes);
+    this.refreshHandedGauges();
+  }
+
+  private refreshHandedGauges(): void {
+    metrics.handedEntries.set(this.handedGlobal.size);
+    metrics.handedBytes.set(this.handedBytes);
+  }
+
+  /**
+   * Release an entry's byte accounting and handed registration. The caller
+   * removes it from `channel.messageBuffer`. `reason` is set when the entry is
+   * dropped without having been delivered or confirmed.
+   */
+  private dropEntryAccounting(
+    channel: Channel,
+    entry: BufferedMessage,
+    reason?: EvictionReason
+  ): void {
+    if (reason) {
+      metrics.evictedEntries.inc({ reason, state: entry.handed ? 'handed' : 'pending' });
+    }
+    this.unmarkHanded(entry);
+    this.releaseBufferedBytes(channel, entry);
+  }
+
   /** Release the one bounded live-egress reservation for a target socket. */
   releaseDirectDelivery(socketId: string): void {
     const reservation = this.directDeliveries.get(socketId);
     if (!reservation) return;
     this.directDeliveries.delete(socketId);
+    if (reservation.entry) reservation.entry.inflight = false;
     reservation.channel.directInflightBytes = Math.max(
       0,
       reservation.channel.directInflightBytes - reservation.sizeBytes
@@ -545,7 +946,7 @@ class ChannelManager {
       0,
       this.totalDirectInflightBytes - reservation.sizeBytes
     );
-    this.releaseIpBytes(reservation.sourceIp, reservation.sizeBytes);
+    if (reservation.sizeBytes > 0) this.releaseIpBytes(reservation.sourceIp, reservation.sizeBytes);
   }
 
   /**
@@ -554,6 +955,16 @@ class ChannelManager {
    * preserves every byte budget while keeping at most one live reservation.
    */
   advanceDirectDelivery(socketId: string): RelayPayload | null {
+    return this.advanceDelivery(socketId)?.data ?? null;
+  }
+
+  /**
+   * Like advanceDirectDelivery, and also reports the delivery stamp when the
+   * target negotiated redelivery. A capable target's entry stays retained
+   * (handed) until it confirms; a legacy target's entry moves into the
+   * reservation as before.
+   */
+  advanceDelivery(socketId: string): AdvancedDelivery | null {
     const reservation = this.directDeliveries.get(socketId);
     if (!reservation) return null;
 
@@ -563,13 +974,28 @@ class ChannelManager {
     if (!participant || channel.terminated) return null;
 
     const nextIndex = channel.messageBuffer.findIndex(
-      (message) => message.targetClientType === participant.clientType
+      (message) => message.targetClientType === participant.clientType && !message.handed
     );
     if (nextIndex < 0) return null;
-
-    const next = channel.messageBuffer.splice(nextIndex, 1)[0];
+    const next = channel.messageBuffer[nextIndex];
     if (!next) return null;
 
+    const direction = channel.directions[participant.clientType];
+    direction.handed = Math.max(direction.handed, next.number);
+
+    if (direction.capable) {
+      this.markHanded(next);
+      next.inflight = true;
+      this.directDeliveries.set(socketId, {
+        channel,
+        sourceIp: next.sourceIp,
+        sizeBytes: 0,
+        entry: next,
+      });
+      return { data: next.data, delivery: { epoch: channel.epoch, number: next.number } };
+    }
+
+    channel.messageBuffer.splice(nextIndex, 1);
     this.releaseBufferedBytes(channel, next);
     this.directDeliveries.set(socketId, {
       channel,
@@ -579,7 +1005,7 @@ class ChannelManager {
     channel.directInflightBytes += next.sizeBytes;
     this.totalDirectInflightBytes += next.sizeBytes;
     this.retainIpBytes(next.sourceIp, next.sizeBytes);
-    return next.data;
+    return { data: next.data };
   }
 
   hasDirectDelivery(socketId: string): boolean {
@@ -631,7 +1057,7 @@ class ChannelManager {
 
     return {
       participantCount: channel.participants.size,
-      bufferedMessages: channel.messageBuffer.length,
+      bufferedMessages: channel.messageBuffer.filter((msg) => !msg.handed).length,
       lastActivity: channel.lastActivity,
       age: Date.now() - channel.lastActivity,
     };
@@ -661,7 +1087,7 @@ class ChannelManager {
       const retained: BufferedMessage[] = [];
       for (const message of channel.messageBuffer) {
         if (now - message.timestamp < BUFFER_TTL_MS) retained.push(message);
-        else this.releaseBufferedBytes(channel, message);
+        else this.dropEntryAccounting(channel, message, 'age');
       }
       channel.messageBuffer = retained;
 
@@ -699,15 +1125,19 @@ class ChannelManager {
 
     for (const channel of this.channels.values()) {
       totalParticipants += channel.participants.size;
-      totalBuffered += channel.messageBuffer.length;
+      for (const msg of channel.messageBuffer) {
+        if (!msg.handed) totalBuffered += 1;
+      }
     }
 
     return {
       activeChannels: this.channels.size,
       totalParticipants,
       totalBufferedMessages: totalBuffered,
-      totalBufferedBytes: this.totalBufferedBytes,
+      totalBufferedBytes: Math.max(0, this.totalBufferedBytes - this.handedBytes),
       totalDirectInflightBytes: this.totalDirectInflightBytes,
+      totalHandedEntries: this.handedGlobal.size,
+      totalHandedBytes: this.handedBytes,
     };
   }
 
@@ -737,6 +1167,10 @@ class ChannelManager {
     this.totalDirectInflightBytes = 0;
     this.directDeliveries.clear();
     this.bufferedBytesByIp.clear();
+    this.handedGlobal.clear();
+    this.handedByIp.clear();
+    this.handedBytes = 0;
+    this.refreshHandedGauges();
   }
 }
 

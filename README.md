@@ -9,12 +9,14 @@ Backend API service for [MyQRLWallet](https://qrlwallet.com) - a web wallet for 
 The backend provides two main services:
 
 ### 1. RPC Proxy (`POST /api/qrl-rpc/:network`)
+
 - Routes JSON-RPC calls to QRL blockchain nodes
 - Supports testnet and mainnet RPC endpoints
 - Response caching via node-cache
 - CORS handling for browser requests
 
 ### 2. Transaction History (`POST /api/tx-history`)
+
 - Proxies transaction history requests to the configured explorer for the selected network
 - Pagination support
 
@@ -40,6 +42,7 @@ cp .env.example .env
 ```
 
 Edit `.env` with your settings:
+
 ```env
 PORT=3000
 LISTEN_HOST=127.0.0.1
@@ -90,14 +93,14 @@ npm run lint       # eslint (strict-type-checked)
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, mainnet) |
-| GET | `/api/qrl-rpc/:network` | Usage, allowed methods, `configured` and `ready` for that network; 404 for an unknown network |
-| POST | `/api/tx-history` | Get transaction history for address |
-| GET | `/api/ipfs/:cid[/path]` | Fetch IPFS content through ordered gateways |
-| GET | `/health` | RPC readiness check |
-| GET | `/health/live` | Process liveness check |
+| Method | Endpoint                | Description                                                                                   |
+| ------ | ----------------------- | --------------------------------------------------------------------------------------------- |
+| POST   | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, mainnet)                                              |
+| GET    | `/api/qrl-rpc/:network` | Usage, allowed methods, `configured` and `ready` for that network; 404 for an unknown network |
+| POST   | `/api/tx-history`       | Get transaction history for address                                                           |
+| GET    | `/api/ipfs/:cid[/path]` | Fetch IPFS content through ordered gateways                                                   |
+| GET    | `/health`               | RPC readiness check                                                                           |
+| GET    | `/health/live`          | Process liveness check                                                                        |
 
 ### RPC Proxy Example
 
@@ -146,6 +149,65 @@ Relay payloads use the same byte budgets for offline buffering and live
 transport delivery. A slow counterparty cannot grow Socket.IO's internal
 egress queue without bound; accepted buffered payloads are delivered on its
 next reconnect. Custom relay control events also share a per-IP rate limit.
+
+#### Relay redelivery (receiver acknowledgement)
+
+Without redelivery the relay hands a message to the receiver's socket and keeps
+no copy. A message written to a socket that is closing or half-open is lost.
+With redelivery the relay keeps each message until the receiver confirms it and
+lists it again when the receiver rejoins. The feature is off unless
+`RELAY_REDELIVERY_ENABLED=true`. A client that does not send the `redelivery`
+join field sees the same envelope, acknowledgements, refusals and texts as
+before, and never receives a message twice.
+
+| Where                             | Field or event                                                    | Meaning                                                                                                                                                                             |
+| --------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `join_channel` request            | `redelivery: { v: 1, epoch: string or null, last: integer >= 0 }` | The receiver supports redelivery. `epoch` and `last` are the position it last processed (`null` and `0` when it has none). A missing or invalid field makes the join a legacy join. |
+| `join_channel` ack                | `redelivery: { v: 1, epoch: string, through: integer >= 0 }`      | Redelivery is active for this socket. Absent when the switch is off, on a tombstone, or when the request had no valid field.                                                        |
+| `join_channel` ack                | `bufferedMessages`                                                | With the field: every retained message above `through`, ascending, numbered (at most 50). Without it: the pending messages, as before.                                              |
+| `message`, relay to receiver      | `deliveryEpoch`, `deliveryNumber`                                 | Added to the envelope only for a receiver whose join carried the field.                                                                                                             |
+| `delivery_ack`, receiver to relay | `{ channelId, epoch, through }`                                   | Cumulative confirmation of every message up to `through`. The callback is optional and receives `{ success: boolean }`.                                                             |
+
+`epoch` is an opaque label of one channel record (`^[A-Za-z0-9_-]{1,64}$`, 32
+hex characters from the relay). A restart or the expiry of an empty channel
+record starts a new epoch and numbering from 1. Numbers count per direction and
+cover every accepted message. The relay never inspects the encrypted `message`
+value.
+
+A `delivery_ack` counts only from the socket holding the receiving role, with
+redelivery negotiated, for the current epoch, and for a number the relay has
+handed out and not yet confirmed. Anything else is ignored. A confirmation
+releases handed entries only; a pending entry at or below `through` stays.
+Confirmations use their own rate bucket of 300 per minute per address. With the
+switch off the event is ignored without any reply, as on a relay that has no
+such handler.
+
+A join whose `redelivery` claim carries the channel's own epoch and a `last`
+above the highest number the relay has issued for that direction is treated as
+invalid, so that join is a legacy join. An honest receiver is never ahead within
+one epoch, and it becomes capable again at its next join.
+
+Bounds: at most 50 retained messages per direction, kept for at most 5 minutes
+from acceptance. Retained messages count once in the existing per-channel,
+per-address and global byte budgets. Before a sender is refused for a byte
+budget the relay makes room in this order: handed messages (oldest first,
+within the scope of the budget that is short), then, when the channel holds 50
+or more messages in total, its overall oldest message, whose bytes count as
+freed. The frame currently in flight to a receiver is exempt from the release
+for byte budgets only; the count limit and the 5 minute expiry can still drop
+it. A sender is refused only where the relay refused before, with the same
+texts. If a hand-off to a capable receiver fails, the message stays pending and
+the sender's acknowledgement is `{ success: true, buffered: true }`. Closing a
+channel releases all of its retained messages. A failed room leave after a
+channel switch disconnects the socket.
+
+Stats keep their meaning: `totalBufferedMessages`, `totalBufferedBytes` and the
+buffered-bytes gauge count pending messages only. Handed messages and bytes are
+reported in `totalHandedEntries`, `totalHandedBytes` and the handed gauges. New
+Prometheus metrics: `relay_handed_entries`, `relay_handed_bytes`,
+`relay_redelivered_entries_total`, `relay_delivery_acks_total`,
+`relay_evicted_entries_total`, `relay_redelivery_joins_total` and
+`relay_room_leave_failures_total`.
 
 ### Transaction History Example
 
@@ -233,6 +295,7 @@ behind an isolated reverse proxy/ClusterIP. Configure `TRUSTED_PROXY_CIDRS`
 with the proxy peer CIDRs before accepting `X-Forwarded-For`.
 
 The container:
+
 - Uses Node.js 22 Alpine with non-root user (UID 1000)
 - Serves on port 3000
 - Includes process health check at `/health/live`
@@ -262,12 +325,12 @@ kubectl apply -f k8s/hpa.yaml
 
 ### Manifests
 
-| File | Description |
-|------|-------------|
+| File              | Description                                     |
+| ----------------- | ----------------------------------------------- |
 | `deployment.yaml` | 2 replicas with health checks, security context |
-| `service.yaml` | ClusterIP service on port 3000 |
-| `configmap.yaml` | Non-sensitive config (RPC URLs, CORS) |
-| `hpa.yaml` | Horizontal Pod Autoscaler (2-10 replicas) |
+| `service.yaml`    | ClusterIP service on port 3000                  |
+| `configmap.yaml`  | Non-sensitive config (RPC URLs, CORS)           |
+| `hpa.yaml`        | Horizontal Pod Autoscaler (2-10 replicas)       |
 
 ### Security Features
 
@@ -300,19 +363,20 @@ CI runs `node scripts/audit-gate.mjs` as the last step of `test (22.x)`, blockin
 ### Required GitHub Configuration
 
 **Secrets** (Settings → Secrets and variables → Actions → Secrets):
+
 - `KUBECONFIG` - Base64-encoded kubeconfig for deployment
 
 ## Technology Stack
 
-| Category | Technology |
-|----------|------------|
-| Runtime | Node.js 22 |
-| Language | TypeScript (strict, compiled to `dist/`) |
-| Framework | Express.js |
-| HTTP Client | Native fetch / Axios |
-| Caching | node-cache |
-| Rate Limiting | express-rate-limit |
-| Container | Node.js Alpine |
+| Category      | Technology                               |
+| ------------- | ---------------------------------------- |
+| Runtime       | Node.js 22                               |
+| Language      | TypeScript (strict, compiled to `dist/`) |
+| Framework     | Express.js                               |
+| HTTP Client   | Native fetch / Axios                     |
+| Caching       | node-cache                               |
+| Rate Limiting | express-rate-limit                       |
+| Container     | Node.js Alpine                           |
 
 ## Project Structure
 
