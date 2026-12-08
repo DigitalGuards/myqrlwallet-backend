@@ -922,6 +922,36 @@ describe('Dormant mainnet configuration', () => {
       }
     });
 
+    const testnet512RouteEnv = {
+      ...testnet512PinEnv,
+      RPC_ENDPOINTS_TESTNET512: 'http://127.0.0.1:38545',
+    };
+
+    it('keeps testnet512 history off without its pinned route or with a shared origin', () => {
+      for (const env of [
+        { TX_HISTORY_ORIGIN_TESTNET512: 'https://explorer512.example' },
+        {
+          RPC_ENDPOINTS_TESTNET512: 'http://127.0.0.1:38545',
+          TX_HISTORY_ORIGIN_TESTNET512: 'https://explorer512.example',
+        },
+        { ...testnet512RouteEnv, TX_HISTORY_ORIGIN_TESTNET512: 'https://shorscan.com' },
+      ]) {
+        const child = loadHistory(env);
+        expect(child.status, `${JSON.stringify(env)} ${child.stderr}`).to.equal(0);
+        expect(JSON.parse(child.stdout.trim()).testnet512, JSON.stringify(env)).to.equal(null);
+        expect(child.stderr).to.include('Testnet512 transaction history stays off');
+      }
+    });
+
+    it('serves testnet512 history from its own origin once its route is pinned', () => {
+      const child = loadHistory({
+        ...testnet512RouteEnv,
+        TX_HISTORY_ORIGIN_TESTNET512: 'https://explorer512.example',
+      });
+      expect(child.status, child.stderr).to.equal(0);
+      expect(JSON.parse(child.stdout.trim()).testnet512).to.equal('https://explorer512.example');
+    });
+
     it('serves mainnet history from its own origin once mainnet is pinned', () => {
       const child = loadHistory({
         ...mainnetPinEnv,

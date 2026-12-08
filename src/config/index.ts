@@ -514,6 +514,21 @@ if (testnet512Problem !== null) {
   console.error(`[config] Testnet512 stays dormant: ${testnet512Problem}`);
   CONFIG.RPC_ENDPOINTS.testnet512 = [];
 }
+// Testnet512 history needs a live, pinned testnet512 route and an explorer of
+// its own: an origin shared with another network answers for that chain.
+const testnet512History = CONFIG.TX_HISTORY_ORIGINS.testnet512;
+if (
+  testnet512History !== null &&
+  (CONFIG.RPC_ENDPOINTS.testnet512.length === 0 ||
+    CONFIG.RPC_EXPECTED_IDENTITIES.testnet512 === null ||
+    testnet512History === CONFIG.TX_HISTORY_ORIGINS.testnet ||
+    testnet512History === CONFIG.TX_HISTORY_ORIGINS.dev)
+) {
+  console.error(
+    '[config] Testnet512 transaction history stays off: it needs pinned testnet512 RPC endpoints and an origin of its own'
+  );
+  CONFIG.TX_HISTORY_ORIGINS.testnet512 = null;
+}
 
 // An unpinned or overlapping mainnet stays dormant: the rest of the backend
 // (testnet RPC, the dApp relay, history) keeps serving, and the reason is
