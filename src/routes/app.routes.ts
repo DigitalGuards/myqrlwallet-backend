@@ -57,9 +57,9 @@ appRouter.post(
     }
 
     // Clamp page/limit before proxying. Without this, a single request with
-    // limit=100000 forces zondscan to return (and us to buffer) an enormous
+    // limit=100000 forces ShorScan to return (and us to buffer) an enormous
     // response, and a no-timeout axios call below would block the worker for
-    // the full TCP timeout (~2 min) if zondscan stalls.
+    // the full TCP timeout (~2 min) if ShorScan stalls.
     const page = clampPositiveInt(isRecord(body) ? body.page : undefined, 1, TX_HISTORY_MAX_PAGE);
     const limit = clampPositiveInt(
       isRecord(body) ? body.limit : undefined,

@@ -77,8 +77,30 @@ TX_HISTORY_ORIGIN_MAINNET=<https-origin-of-a-mainnet-explorer>
 Startup stops when mainnet endpoints are set without both pins, when a mainnet
 endpoint matches any testnet or dev endpoint (compared after URL normalization,
 with every loopback spelling treated as one host), or when the mainnet chain ID
-or genesis hash equals the testnet pin. Keep `RPC_REQUIRED_NETWORKS=testnet`
+or genesis hash equals a testnet pin. Keep `RPC_REQUIRED_NETWORKS=testnet`
 until `/health` shows mainnet ready.
+
+### Second test network: `testnet512`
+
+The QRL 2.0 test network with Keccak-512 (64-byte) block and transaction
+hashes, chain 3151910, runs next to the previous test network (chain 3151909)
+until that one is removed. `/api/qrl-rpc/testnet` keeps serving the previous
+network for the installed apps, and `/api/qrl-rpc/testnet512` serves the new
+one. Like mainnet, `testnet512` is dormant until configured, and its endpoints
+need both identity pins (without them it stays dormant and startup logs why):
+
+```env
+RPC_ENDPOINTS_TESTNET512=<node-url>[,<failover-url>]
+RPC_EXPECTED_CHAIN_ID_TESTNET512=3151910
+RPC_EXPECTED_GENESIS_HASH_TESTNET512=<0x-prefixed-64-byte-genesis-hash>
+RPC_REQUIRED_NETWORKS=testnet,testnet512
+```
+
+When the previous test network is removed, set the `TESTNET` endpoint and pin
+variables to the values of the `TESTNET512` ones (both routes then serve the
+same chain), move the clients back to `/api/qrl-rpc/testnet`, and unset the
+`TESTNET512` variables and drop it from `RPC_REQUIRED_NETWORKS` once no client
+calls `/api/qrl-rpc/testnet512`.
 
 ### Development
 
@@ -95,7 +117,7 @@ npm run lint       # eslint (strict-type-checked)
 
 | Method | Endpoint                | Description                                                                                   |
 | ------ | ----------------------- | --------------------------------------------------------------------------------------------- |
-| POST   | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, mainnet)                                              |
+| POST   | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, testnet512, mainnet)                                  |
 | GET    | `/api/qrl-rpc/:network` | Usage, allowed methods, `configured` and `ready` for that network; 404 for an unknown network |
 | POST   | `/api/tx-history`       | Get transaction history for address                                                           |
 | GET    | `/api/ipfs/:cid[/path]` | Fetch IPFS content through ordered gateways                                                   |
@@ -134,11 +156,13 @@ Cached chain identity responses also require a currently ready endpoint.
 
 Each network can additionally pin both `RPC_EXPECTED_CHAIN_ID_<NETWORK>` (a
 positive decimal integer, at most 256 bits) and
-`RPC_EXPECTED_GENESIS_HASH_<NETWORK>` (`0x` followed by exactly 64 hex characters).
-Use the `DEV`, `TESTNET`, or `MAINNET` suffix. Both variables must be absent to
-disable identity binding; partial, blank, or malformed pins stop startup.
-Mainnet endpoints always require both mainnet pins, and both mainnet pins must
-differ from the testnet pins.
+`RPC_EXPECTED_GENESIS_HASH_<NETWORK>` (`0x` followed by exactly 64 or exactly 128
+hex characters: 32-byte hashes on the previous test network, 64-byte hashes on
+the Keccak-512 networks). Use the `DEV`, `TESTNET`, `TESTNET512`, or `MAINNET`
+suffix. Both variables must be absent to disable identity binding; partial,
+blank, or malformed pins stop startup. Mainnet and testnet512 endpoints always
+require both of their pins, and both mainnet pins must differ from the testnet
+and testnet512 pins.
 Configured polls verify `qrl_chainId` and block zero's hash within the existing
 poll timeout and response limits. A failed poll immediately revokes that
 endpoint's identity readiness, including cached responses, independently of the
@@ -217,11 +241,11 @@ curl -X POST https://qrlwallet.com/api/tx-history \
   -d '{"network": "testnet", "address": "Q1234...", "page": 1, "limit": 10}'
 ```
 
-The required `network` field accepts `dev`, `testnet`, or `mainnet`. A missing or
-invalid network returns 400. Configure fixed explorer origins using
-`TX_HISTORY_ORIGIN_DEV`, `TX_HISTORY_ORIGIN_TESTNET`, and
-`TX_HISTORY_ORIGIN_MAINNET`; requests cannot select a destination URL. Testnet
-defaults to `https://zondscan.com`. Dev and mainnet are unconfigured by default,
+The required `network` field accepts `dev`, `testnet`, `testnet512`, or `mainnet`.
+A missing or invalid network returns 400. Configure fixed explorer origins using
+`TX_HISTORY_ORIGIN_DEV`, `TX_HISTORY_ORIGIN_TESTNET`, `TX_HISTORY_ORIGIN_TESTNET512`,
+and `TX_HISTORY_ORIGIN_MAINNET`; requests cannot select a destination URL. Testnet
+defaults to `https://shorscan.com`. Dev, testnet512 and mainnet are unconfigured by default,
 and any unconfigured network returns 501 with `HISTORY_UNAVAILABLE`. A blank
 origin disables history for that network. Origins must be credential-free HTTPS
 origins, with HTTP allowed only for explicit loopback origins. History requests

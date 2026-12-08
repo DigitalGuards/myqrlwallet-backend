@@ -9,7 +9,8 @@
     "diff": "^8.0.3",
     "express": {
       "qs": "^6.16.0"
-    }
+    },
+    "ws": "^8.23.1"
   },
   "scripts": {
     "start": "node server.js",
