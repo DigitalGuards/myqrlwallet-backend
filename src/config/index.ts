@@ -1,13 +1,27 @@
 import dotenv from 'dotenv';
 import { isIP } from 'node:net';
+import { CHAIN_HASH_PATTERN } from '../utils/chain-hash.js';
 
 // Load environment variables from .env file
 dotenv.config({ quiet: true });
 
-export type NetworkName = 'dev' | 'testnet' | 'mainnet';
+/**
+ * `testnet512` is the QRL 2.0 test network with Keccak-512 (64-byte) block and
+ * transaction hashes, chain 3151910, served at `/api/qrl-rpc/testnet512` next
+ * to the previous test network on `/api/qrl-rpc/testnet` (chain 3151909) while
+ * installed apps still use that one. It stays dormant until its endpoints and
+ * both identity pins are configured (`RPC_ENDPOINTS_TESTNET512`,
+ * `RPC_EXPECTED_CHAIN_ID_TESTNET512`, `RPC_EXPECTED_GENESIS_HASH_TESTNET512`).
+ *
+ * Cleanup when the previous test network is removed: point the `TESTNET` keys
+ * at this network, move the clients back to `/testnet`, and unset the
+ * `TESTNET512` keys once no client calls `/testnet512` (the route then answers
+ * 503). The name itself goes with the code cleanup after that.
+ */
+export type NetworkName = 'dev' | 'testnet' | 'testnet512' | 'mainnet';
 
 export function isNetworkName(value: string): value is NetworkName {
-  return value === 'dev' || value === 'testnet' || value === 'mainnet';
+  return value === 'dev' || value === 'testnet' || value === 'testnet512' || value === 'mainnet';
 }
 
 /**
@@ -145,7 +159,11 @@ export interface RpcIdentity {
   genesisHash: string;
 }
 
-/** Both pins are optional together. Partial or malformed identity configuration is fatal. */
+/**
+ * Both pins are optional together. Partial or malformed identity configuration
+ * is fatal. The genesis hash is 32 bytes on the previous test network and 64
+ * bytes on the Keccak-512 networks.
+ */
 export function parseRpcIdentity(
   chainId: string | undefined,
   genesisHash: string | undefined
@@ -155,11 +173,11 @@ export function parseRpcIdentity(
     chainId === undefined ||
     genesisHash === undefined ||
     !/^[1-9][0-9]{0,77}$/.test(chainId) ||
-    !/^0x[0-9a-fA-F]{64}$/.test(genesisHash) ||
+    !CHAIN_HASH_PATTERN.test(genesisHash) ||
     BigInt(chainId) >= 1n << 256n
   ) {
     throw new Error(
-      'RPC expected identity requires both a positive decimal uint256 chain ID and a 32-byte genesis hash'
+      'RPC expected identity requires both a positive decimal uint256 chain ID and a 32-byte or 64-byte genesis hash'
     );
   }
   return { chainId: `0x${BigInt(chainId).toString(16)}`, genesisHash: genesisHash.toLowerCase() };
@@ -198,8 +216,8 @@ export function rpcEndpointKey(endpoint: string): string {
 
 /**
  * Mainnet separation check. Mainnet endpoints need both identity pins, may not
- * share an upstream with testnet or dev, and the mainnet pins must differ from
- * the testnet pins in both chain ID and genesis hash. Pins without endpoints
+ * share an upstream with either testnet or dev, and the mainnet pins must
+ * differ from both testnet pins in chain ID and genesis hash. Pins without endpoints
  * stay valid (a pinned, dormant mainnet). This is defense in depth behind the
  * identity pins: two different DNS names for one node cannot be detected here.
  * Messages name list positions only, because endpoint URLs can carry
@@ -214,7 +232,9 @@ export function mainnetSeparationProblem(
     return 'Mainnet RPC endpoints require RPC_EXPECTED_CHAIN_ID_MAINNET and RPC_EXPECTED_GENESIS_HASH_MAINNET; leave the mainnet endpoint variables unset or blank to keep mainnet dormant';
   }
 
-  const otherKeys = new Set([...endpoints.testnet, ...endpoints.dev].map(rpcEndpointKey));
+  const otherKeys = new Set(
+    [...endpoints.testnet, ...endpoints.testnet512, ...endpoints.dev].map(rpcEndpointKey)
+  );
   const overlap = endpoints.mainnet.findIndex((endpoint) =>
     otherKeys.has(rpcEndpointKey(endpoint))
   );
@@ -222,14 +242,32 @@ export function mainnetSeparationProblem(
     return `Mainnet RPC endpoint ${String(overlap + 1)} must differ from every testnet and dev RPC endpoint`;
   }
 
-  const testnetIdentity = identities.testnet;
   if (
     mainnetIdentity !== null &&
-    testnetIdentity !== null &&
-    (mainnetIdentity.chainId === testnetIdentity.chainId ||
-      mainnetIdentity.genesisHash === testnetIdentity.genesisHash)
+    [identities.testnet, identities.testnet512].some(
+      (testnetIdentity) =>
+        testnetIdentity !== null &&
+        (mainnetIdentity.chainId === testnetIdentity.chainId ||
+          mainnetIdentity.genesisHash === testnetIdentity.genesisHash)
+    )
   ) {
     return 'Mainnet chain ID and genesis hash pins must both differ from the testnet pins';
+  }
+  return null;
+}
+
+/**
+ * The Keccak-512 test network runs beside the previous test network, so a
+ * route that is not bound to its chain could serve the wrong one without any
+ * error. Its endpoints therefore need both identity pins, as mainnet does.
+ * Returns the problem, or null.
+ */
+export function testnet512IdentityProblem(
+  endpoints: Record<NetworkName, readonly string[]>,
+  identities: Record<NetworkName, RpcIdentity | null>
+): string | null {
+  if (endpoints.testnet512.length > 0 && identities.testnet512 === null) {
+    return 'Testnet512 RPC endpoints require RPC_EXPECTED_CHAIN_ID_TESTNET512 and RPC_EXPECTED_GENESIS_HASH_TESTNET512; leave the testnet512 endpoint variables unset or blank to keep it dormant';
   }
   return null;
 }
@@ -372,11 +410,15 @@ export const CONFIG: AppConfig = {
     .filter((origin) => origin.length > 0),
 
   RPC_ENDPOINTS: {
-    // Dev and mainnet stay dormant until configured. No shipped client calls
-    // the dev network, and an unset mainnet must never reach a local node that
-    // serves some other chain under the mainnet name.
+    // Dev, testnet512 and mainnet stay dormant until configured. No shipped
+    // client calls the dev network, and an unset mainnet or testnet512 must
+    // never reach a local node that serves some other chain under its name.
     dev: parseDormantEndpointList(process.env.RPC_ENDPOINTS_DEV, process.env.RPC_ENDPOINT_DEV),
     testnet: parseEndpointList('TESTNET', ['http://localhost:8545']),
+    testnet512: parseDormantEndpointList(
+      process.env.RPC_ENDPOINTS_TESTNET512,
+      process.env.RPC_ENDPOINT_TESTNET512
+    ),
     mainnet: parseDormantEndpointList(
       process.env.RPC_ENDPOINTS_MAINNET,
       process.env.RPC_ENDPOINT_MAINNET
@@ -392,6 +434,10 @@ export const CONFIG: AppConfig = {
       process.env.RPC_EXPECTED_CHAIN_ID_TESTNET,
       process.env.RPC_EXPECTED_GENESIS_HASH_TESTNET
     ),
+    testnet512: parseRpcIdentity(
+      process.env.RPC_EXPECTED_CHAIN_ID_TESTNET512,
+      process.env.RPC_EXPECTED_GENESIS_HASH_TESTNET512
+    ),
     mainnet: parseRpcIdentity(
       process.env.RPC_EXPECTED_CHAIN_ID_MAINNET,
       process.env.RPC_EXPECTED_GENESIS_HASH_MAINNET
@@ -401,6 +447,7 @@ export const CONFIG: AppConfig = {
   TX_HISTORY_ORIGINS: {
     dev: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_DEV, null),
     testnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET, 'https://shorscan.com'),
+    testnet512: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET512, null),
     mainnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_MAINNET, null),
   },
 
@@ -457,6 +504,17 @@ export const CONFIG: AppConfig = {
   IPFS_MAX_INFLIGHT_BYTES: parsePositiveInt(process.env.IPFS_MAX_INFLIGHT_BYTES, 40 * 1024 * 1024),
 };
 
+// An unpinned testnet512 stays dormant the same way.
+const testnet512Problem = testnet512IdentityProblem(
+  CONFIG.RPC_ENDPOINTS,
+  CONFIG.RPC_EXPECTED_IDENTITIES
+);
+if (testnet512Problem !== null) {
+  // Configuration initializes before the structured logger is available.
+  console.error(`[config] Testnet512 stays dormant: ${testnet512Problem}`);
+  CONFIG.RPC_ENDPOINTS.testnet512 = [];
+}
+
 // An unpinned or overlapping mainnet stays dormant: the rest of the backend
 // (testnet RPC, the dApp relay, history) keeps serving, and the reason is
 // logged at startup. Mainnet history needs a separated, pinned mainnet and an
@@ -476,6 +534,7 @@ if (
   (mainnetProblem !== null ||
     CONFIG.RPC_EXPECTED_IDENTITIES.mainnet === null ||
     mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.testnet ||
+    mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.testnet512 ||
     mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.dev)
 ) {
   console.error(

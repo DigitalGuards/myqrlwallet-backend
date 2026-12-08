@@ -6,6 +6,7 @@ import { isArray, isRecord } from '../utils/guards.js';
 import { readStringParam } from '../utils/route-params.js';
 import { logger } from '../utils/logger.js';
 import { isQrlAddress, QRL_ADDRESS_FORMAT } from '../utils/qrl-address.js';
+import { isChainHash } from '../utils/chain-hash.js';
 
 const log = logger.child({ module: 'rpc-security' });
 
@@ -287,8 +288,9 @@ export const rpcParamsValidator = (req: Request, res: Response, next: NextFuncti
         sendRpcError(res, 400, id, -32602, 'Invalid params: transaction hash required');
         return;
       }
-      // Validate tx hash format (0x + 64 hex chars)
-      if (!/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+      // Validate tx hash format: 0x + 64 hex (32 bytes, previous test
+      // network) or 0x + 128 hex (64 bytes, Keccak-512 networks).
+      if (!isChainHash(txHash)) {
         sendRpcError(res, 400, id, -32602, 'Invalid params: invalid transaction hash format');
         return;
       }
@@ -325,8 +327,7 @@ export const rpcParamsValidator = (req: Request, res: Response, next: NextFuncti
 
       if (filter.blockHash !== undefined && filter.blockHash !== null) {
         if (
-          typeof filter.blockHash !== 'string' ||
-          !/^0x[a-fA-F0-9]{64}$/.test(filter.blockHash) ||
+          !isChainHash(filter.blockHash) ||
           filter.fromBlock !== undefined ||
           filter.toBlock !== undefined
         ) {
@@ -335,7 +336,7 @@ export const rpcParamsValidator = (req: Request, res: Response, next: NextFuncti
             400,
             id,
             -32602,
-            'Invalid params: blockHash must be a 32-byte hash and cannot be combined with a range'
+            'Invalid params: blockHash must be a 32-byte or 64-byte hash and cannot be combined with a range'
           );
           return;
         }
