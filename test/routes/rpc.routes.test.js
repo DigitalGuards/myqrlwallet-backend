@@ -71,11 +71,16 @@ describe('RPC Routes', () => {
   describe('qrl_getTransactionByHash', () => {
     const method = 'qrl_getTransactionByHash';
     const hash = `0x${'ab'.repeat(32)}`;
+    // Keccak-512 networks: 64-byte transaction hashes.
+    const wideHash = `0x${'cd'.repeat(64)}`;
 
     for (const [name, txHash, id] of [
       ['lowercase', hash, 'tx-lookup'],
       ['uppercase digits', `0x${'AB'.repeat(32)}`, 42],
       ['mixed-case digits', `0x${'aB'.repeat(32)}`, null],
+      ['lowercase 64-byte', wideHash, 'wide-lookup'],
+      ['uppercase 64-byte', `0x${'CD'.repeat(64)}`, 43],
+      ['mixed-case 64-byte', `0x${'cD'.repeat(64)}`, null],
     ]) {
       it(`forwards a ${name} hash and the caller id unchanged`, async () => {
         const result = { hash: txHash, value: '0x64', blockNumber: '0x10' };
@@ -131,9 +136,15 @@ describe('RPC Routes', () => {
       ['long hash', [`0x${'a'.repeat(65)}`]],
       ['non-hex hash', [`0x${'g'.repeat(64)}`]],
       ['QRL address', [qip55Address]],
-      ['64-byte value', [`0x${'a'.repeat(128)}`]],
+      ['48-byte value', [`0x${'a'.repeat(96)}`]],
+      ['short 64-byte hash', [`0x${'a'.repeat(127)}`]],
+      ['long 64-byte hash', [`0x${'a'.repeat(129)}`]],
+      ['65-byte value', [`0x${'a'.repeat(130)}`]],
+      ['non-hex 64-byte hash', [`0x${'g'.repeat(128)}`]],
+      ['64-byte hash without prefix', ['cd'.repeat(64)]],
       ['padded hash', [` ${hash}`]],
       ['trailing newline', [`${hash}\n`]],
+      ['padded 64-byte hash', [`${wideHash} `]],
     ]) {
       it(`rejects ${name} before forwarding`, async () => {
         const res = await request
@@ -194,6 +205,92 @@ describe('RPC Routes', () => {
         CONFIG.TRUSTED_PROXY_CIDRS = originalTrustedProxies;
       }
     });
+  });
+
+  describe('qrl_getTransactionReceipt', () => {
+    const method = 'qrl_getTransactionReceipt';
+
+    for (const [name, txHash] of [
+      ['32-byte', `0x${'ab'.repeat(32)}`],
+      ['64-byte', `0x${'cd'.repeat(64)}`],
+    ]) {
+      it(`forwards a ${name} transaction hash`, async () => {
+        rpcServiceStub.resolves({ jsonrpc: '2.0', id: 7, result: null });
+
+        const res = await request
+          .execute(app)
+          .post('/api/qrl-rpc/testnet512')
+          .send({ jsonrpc: '2.0', id: 7, method, params: [txHash] });
+
+        expect(res).to.have.status(200);
+        expect(rpcServiceStub.firstCall.args.slice(0, 3)).to.deep.equal([
+          'testnet512',
+          method,
+          [txHash],
+        ]);
+      });
+    }
+
+    for (const [name, txHash] of [
+      ['48-byte', `0x${'a'.repeat(96)}`],
+      ['odd 64-byte', `0x${'a'.repeat(127)}`],
+      ['65-byte', `0x${'a'.repeat(130)}`],
+      ['non-hex 64-byte', `0x${'z'.repeat(128)}`],
+    ]) {
+      it(`rejects a ${name} value before forwarding`, async () => {
+        const res = await request
+          .execute(app)
+          .post('/api/qrl-rpc/testnet')
+          .send({ jsonrpc: '2.0', id: 8, method, params: [txHash] });
+
+        expect(res).to.have.status(400);
+        expect(res.body.error.message).to.equal('Invalid params: invalid transaction hash format');
+        expect(rpcServiceStub.called).to.equal(false);
+      });
+    }
+  });
+
+  describe('qrl_getLogs blockHash', () => {
+    const post = (filter) =>
+      request
+        .execute(app)
+        .post('/api/qrl-rpc/dev')
+        .send({ jsonrpc: '2.0', id: 1, method: 'qrl_getLogs', params: [filter] });
+
+    for (const [name, blockHash] of [
+      ['32-byte', `0x${'ab'.repeat(32)}`],
+      ['64-byte', `0x${'cd'.repeat(64)}`],
+      ['uppercase 64-byte', `0x${'CD'.repeat(64)}`],
+    ]) {
+      it(`forwards a ${name} block hash filter`, async () => {
+        rpcServiceStub.resolves({ jsonrpc: '2.0', id: 1, result: [] });
+
+        const res = await post({ blockHash, address: qip55Address });
+
+        expect(res).to.have.status(200);
+        expect(rpcServiceStub.firstCall.args[2]).to.deep.equal([
+          { blockHash, address: qip55Address },
+        ]);
+      });
+    }
+
+    for (const [name, filter] of [
+      ['48-byte', { blockHash: `0x${'a'.repeat(96)}` }],
+      ['odd 64-byte', { blockHash: `0x${'a'.repeat(129)}` }],
+      ['65-byte', { blockHash: `0x${'a'.repeat(130)}` }],
+      ['numeric', { blockHash: 7 }],
+      ['64-byte with a range', { blockHash: `0x${'cd'.repeat(64)}`, fromBlock: '0x1' }],
+    ]) {
+      it(`rejects a ${name} block hash filter`, async () => {
+        const res = await post(filter);
+
+        expect(res).to.have.status(400);
+        expect(res.body.error.message).to.equal(
+          'Invalid params: blockHash must be a 32-byte or 64-byte hash and cannot be combined with a range'
+        );
+        expect(rpcServiceStub.called).to.equal(false);
+      });
+    }
   });
 
   describe('qrl_maxPriorityFeePerGas', () => {
@@ -770,6 +867,50 @@ describe('RPC Routes', () => {
       const verified = await request.execute(app).get('/api/qrl-rpc/mainnet');
       expect(verified).to.have.status(200);
       expectDocumentation(verified.body, 'mainnet');
+      expect(verified.body).to.include({ configured: true, ready: true });
+    });
+
+    it('reports a dormant testnet512 as unconfigured and answers its POST with 503', async () => {
+      CONFIG.RPC_ENDPOINTS = { ...CONFIG.RPC_ENDPOINTS, testnet512: [] };
+
+      const res = await request.execute(app).get('/api/qrl-rpc/testnet512');
+      expect(res).to.have.status(200);
+      expectDocumentation(res.body, 'testnet512');
+      expect(res.body).to.include({ configured: false, ready: false });
+
+      rpcServiceStub.restore();
+      const fetchStub = sinon.stub(globalThis, 'fetch').rejects(new Error('unexpected fetch'));
+      try {
+        const post = await request
+          .execute(app)
+          .post('/api/qrl-rpc/testnet512')
+          .send({ jsonrpc: '2.0', id: 1, method: 'qrl_chainId', params: [] });
+        expect(post).to.have.status(503);
+        expect(fetchStub.called).to.equal(false);
+        expect(healthMonitor.networks.has('testnet512')).to.equal(false);
+      } finally {
+        fetchStub.restore();
+        rpcServiceStub = sinon.stub(rpcService, 'executeRPC');
+      }
+    });
+
+    it('reports a configured testnet512 as ready only with its own verified pins', async () => {
+      const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
+      CONFIG.RPC_ENDPOINTS = { ...CONFIG.RPC_ENDPOINTS, testnet512: ['http://wide.test:8545'] };
+      CONFIG.RPC_EXPECTED_IDENTITIES = {
+        ...CONFIG.RPC_EXPECTED_IDENTITIES,
+        testnet512: testnet512Pin,
+      };
+
+      healthMonitor.init();
+      markReady('testnet512', { chainId: '0x301825', genesisHash: `0x${'34'.repeat(32)}` });
+      const mismatched = await request.execute(app).get('/api/qrl-rpc/testnet512');
+      expect(mismatched.body).to.include({ configured: true, ready: false });
+
+      markReady('testnet512', testnet512Pin);
+      const verified = await request.execute(app).get('/api/qrl-rpc/testnet512');
+      expect(verified).to.have.status(200);
+      expectDocumentation(verified.body, 'testnet512');
       expect(verified.body).to.include({ configured: true, ready: true });
     });
 

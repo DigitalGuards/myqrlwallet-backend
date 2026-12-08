@@ -2,6 +2,7 @@ import { CONFIG, isNetworkName, type RpcIdentity } from '../../config/index.js';
 import { logger } from '../../utils/logger.js';
 import { isRecord, toError } from '../../utils/guards.js';
 import { BoundedJsonError, readBoundedJsonResponse } from '../../utils/bounded-json.js';
+import { isChainHash } from '../../utils/chain-hash.js';
 import { notify } from '../notifier.js';
 
 export type EndpointState = 'up' | 'down' | 'stalled' | 'unknown';
@@ -333,8 +334,7 @@ class HealthMonitor {
         if (
           !isRecord(genesis) ||
           genesis.number !== '0x0' ||
-          typeof genesis.hash !== 'string' ||
-          !/^0x[0-9a-fA-F]{64}$/.test(genesis.hash) ||
+          !isChainHash(genesis.hash) ||
           genesis.hash.toLowerCase() !== expectedIdentity.genesisHash
         ) {
           throw new Error('RPC chain identity mismatch');

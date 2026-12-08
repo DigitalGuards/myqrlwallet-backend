@@ -37,7 +37,10 @@ const MAX_NON_HEX_BYTES = 1024;
 const HEX_PATTERN = /^0x[0-9a-fA-F]*$/;
 // Shape only: the node checks the address checksum.
 const ADDRESS_PATTERN = new RegExp(`^Q[0-9a-fA-F]{${QRL_ADDRESS_HEX_LENGTH}}$`);
-const BLOCK_TAG_PATTERN = /^(?:latest|pending|earliest|safe|finalized|0x[0-9a-fA-F]{1,64})$/;
+// A hex block number, or a block hash given as the tag: a 64-byte hash on the
+// Keccak-512 networks (a 32-byte hash already fits the number form).
+const BLOCK_TAG_PATTERN =
+  /^(?:latest|pending|earliest|safe|finalized|0x[0-9a-fA-F]{1,64}|0x[0-9a-fA-F]{128})$/;
 const ENVELOPE_KEYS: ReadonlySet<string> = new Set(['jsonrpc', 'id', 'method', 'params']);
 
 const MAX_ACCESS_LIST_ENTRIES = 64;
