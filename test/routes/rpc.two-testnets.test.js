@@ -18,7 +18,7 @@ const OLD_CHAIN = {
   txHash: `0x${'ab'.repeat(32)}`,
 };
 const NEW_CHAIN = {
-  url: 'http://new-chain.test:38545',
+  url: 'http://new-chain.test:8545',
   chainId: '0x301826',
   genesis:
     '0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10',

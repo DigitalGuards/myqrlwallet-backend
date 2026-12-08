@@ -896,7 +896,7 @@ describe('RPC Routes', () => {
 
     it('reports a configured testnet512 as ready only with its own verified pins', async () => {
       const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
-      CONFIG.RPC_ENDPOINTS = { ...CONFIG.RPC_ENDPOINTS, testnet512: ['http://wide.test:38545'] };
+      CONFIG.RPC_ENDPOINTS = { ...CONFIG.RPC_ENDPOINTS, testnet512: ['http://wide.test:8545'] };
       CONFIG.RPC_EXPECTED_IDENTITIES = {
         ...CONFIG.RPC_EXPECTED_IDENTITIES,
         testnet512: testnet512Pin,

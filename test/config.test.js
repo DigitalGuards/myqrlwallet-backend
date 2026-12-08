@@ -616,7 +616,7 @@ describe('Dormant mainnet configuration', () => {
       const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
       expect(() =>
         assertMainnetSeparation(
-          endpoints(['http://wide.example:38545'], undefined, [], ['HTTP://Wide.example:38545/']),
+          endpoints(['http://wide.example:8545'], undefined, [], ['HTTP://Wide.example:8545/']),
           { ...none, mainnet: mainnetPin, testnet512: testnet512Pin }
         )
       ).to.throw('Mainnet RPC endpoint 1 must differ from every testnet and dev RPC endpoint');
@@ -637,7 +637,7 @@ describe('Dormant mainnet configuration', () => {
       }
       expect(() =>
         assertMainnetSeparation(
-          endpoints(['http://mainnet.example:8545'], undefined, [], ['http://wide.example:38545']),
+          endpoints(['http://mainnet.example:8545'], undefined, [], ['http://wide.example:8545']),
           { ...none, testnet: testnetPin, testnet512: testnet512Pin, mainnet: mainnetPin }
         )
       ).not.to.throw();
@@ -662,7 +662,7 @@ describe('Dormant mainnet configuration', () => {
 
     it('requires both pins for testnet512 endpoints', () => {
       expect(
-        testnet512IdentityProblem(endpoints(['http://wide.example:38545']), {
+        testnet512IdentityProblem(endpoints(['http://wide.example:8545']), {
           ...none,
           testnet: testnetPin,
         })
@@ -670,7 +670,7 @@ describe('Dormant mainnet configuration', () => {
         'Testnet512 RPC endpoints require RPC_EXPECTED_CHAIN_ID_TESTNET512 and RPC_EXPECTED_GENESIS_HASH_TESTNET512'
       );
       expect(
-        testnet512IdentityProblem(endpoints(['http://wide.example:38545']), {
+        testnet512IdentityProblem(endpoints(['http://wide.example:8545']), {
           ...none,
           testnet512: testnet512Pin,
         })
@@ -683,8 +683,8 @@ describe('Dormant mainnet configuration', () => {
       expect(
         testnet512IdentityProblem(
           {
-            ...endpoints(['http://wide.example:38545']),
-            testnet: ['http://wide.example:38545'],
+            ...endpoints(['http://wide.example:8545']),
+            testnet: ['http://wide.example:8545'],
           },
           { ...none, testnet: testnet512Pin, testnet512: testnet512Pin }
         )
@@ -712,7 +712,7 @@ describe('Dormant mainnet configuration', () => {
     it('serves pinned testnet512 endpoints next to an unchanged testnet', () => {
       const child = loadEndpoints({
         ...testnet512PinEnv,
-        RPC_ENDPOINTS_TESTNET512: ' http://wide.example:38545 , http://wide-b.example:38545 ',
+        RPC_ENDPOINTS_TESTNET512: ' http://wide.example:8545 , http://wide-b.example:8545 ',
         RPC_ENDPOINTS_TESTNET: 'http://testnet.example:8545',
         RPC_EXPECTED_CHAIN_ID_TESTNET: '3151909',
         RPC_EXPECTED_GENESIS_HASH_TESTNET: TESTNET_GENESIS,
@@ -722,15 +722,15 @@ describe('Dormant mainnet configuration', () => {
       expect(JSON.parse(child.stdout.trim())).to.deep.equal({
         dev: [],
         testnet: ['http://testnet.example:8545'],
-        testnet512: ['http://wide.example:38545', 'http://wide-b.example:38545'],
+        testnet512: ['http://wide.example:8545', 'http://wide-b.example:8545'],
         mainnet: [],
       });
     });
 
     it('keeps testnet512 dormant and the rest running without both pins', () => {
       for (const env of [
-        { RPC_ENDPOINTS_TESTNET512: 'http://wide.example:38545' },
-        { RPC_ENDPOINT_TESTNET512: 'http://wide.example:38545' },
+        { RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545' },
+        { RPC_ENDPOINT_TESTNET512: 'http://wide.example:8545' },
       ]) {
         const child = loadEndpoints(env);
         expect(child.status, child.stderr).to.equal(0);
@@ -746,7 +746,7 @@ describe('Dormant mainnet configuration', () => {
     it('treats explicitly blank testnet512 variables as disabled', () => {
       for (const env of [
         { RPC_ENDPOINTS_TESTNET512: '', ...testnet512PinEnv },
-        { RPC_ENDPOINTS_TESTNET512: ' , ', RPC_ENDPOINT_TESTNET512: 'http://wide.example:38545' },
+        { RPC_ENDPOINTS_TESTNET512: ' , ', RPC_ENDPOINT_TESTNET512: 'http://wide.example:8545' },
       ]) {
         const child = loadEndpoints(env);
         expect(child.status, `${JSON.stringify(env)} ${child.stderr}`).to.equal(0);
@@ -756,7 +756,7 @@ describe('Dormant mainnet configuration', () => {
 
     it('refuses to initialize the application with a partial testnet512 pin', () => {
       const child = startApp({
-        RPC_ENDPOINTS_TESTNET512: 'http://wide.example:38545',
+        RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545',
         RPC_EXPECTED_CHAIN_ID_TESTNET512: '3151910',
       });
       expect(child.status, child.stderr).to.equal(1);
