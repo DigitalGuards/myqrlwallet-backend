@@ -9,6 +9,7 @@ import {
   resolveListenHost,
   rpcEndpointKey,
   pinnedTestnetIdentityProblem,
+  pinnedTestnetOverlapProblem,
   testnet512IdentityProblem,
 } from '../src/config/index.js';
 import { normalizeClientIpForLimits } from '../src/utils/client-ip.js';
@@ -732,6 +733,52 @@ describe('Dormant mainnet configuration', () => {
       ).to.equal(null);
     });
 
+    it('refuses rc1 pins that repeat the testnet512 chain ID or genesis hash', () => {
+      const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
+      const rc1Endpoints = endpoints(['http://rc1.example:8545']);
+      for (const pin of [
+        { ...testnet512Pin },
+        { chainId: testnet512Pin.chainId, genesisHash: rc1Pin.genesisHash },
+        { chainId: rc1Pin.chainId, genesisHash: testnet512Pin.genesisHash },
+      ]) {
+        expect(
+          pinnedTestnetOverlapProblem('rc1', rc1Endpoints, {
+            ...none,
+            testnet512: testnet512Pin,
+            rc1: pin,
+          }),
+          JSON.stringify(pin)
+        ).to.equal('RC1 chain ID and genesis hash pins must both differ from the testnet512 pins');
+        // The earlier route keeps serving.
+        expect(
+          pinnedTestnetOverlapProblem('testnet512', rc1Endpoints, {
+            ...none,
+            testnet512: testnet512Pin,
+            rc1: pin,
+          })
+        ).to.equal(null);
+      }
+      expect(
+        pinnedTestnetOverlapProblem('rc1', rc1Endpoints, {
+          ...none,
+          testnet512: testnet512Pin,
+          rc1: rc1Pin,
+        })
+      ).to.equal(null);
+      // A dormant rc1 has nothing to refuse, and the plain testnet route may
+      // share its chain during a cleanup.
+      expect(
+        pinnedTestnetOverlapProblem('rc1', endpoints([]), {
+          ...none,
+          testnet512: testnet512Pin,
+          rc1: testnet512Pin,
+        })
+      ).to.equal(null);
+      expect(
+        pinnedTestnetOverlapProblem('rc1', rc1Endpoints, { ...none, testnet: rc1Pin, rc1: rc1Pin })
+      ).to.equal(null);
+    });
+
     it('keeps mainnet apart from the rc1 endpoints and pins too', () => {
       const mainnetSeparation = (rc1Endpoints, identities) =>
         assertMainnetSeparation(
@@ -879,6 +926,23 @@ describe('Dormant mainnet configuration', () => {
         expect(parsed.rc1).to.deep.equal([]);
         expect(parsed.testnet).to.deep.equal(['http://localhost:8545']);
       }
+    });
+
+    it('keeps rc1 dormant and testnet512 serving when rc1 repeats the testnet512 pins', () => {
+      const child = loadEndpoints({
+        ...testnet512PinEnv,
+        RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545',
+        RPC_ENDPOINTS_RC1: 'http://wide.example:8545',
+        RPC_EXPECTED_CHAIN_ID_RC1: testnet512PinEnv.RPC_EXPECTED_CHAIN_ID_TESTNET512,
+        RPC_EXPECTED_GENESIS_HASH_RC1: testnet512PinEnv.RPC_EXPECTED_GENESIS_HASH_TESTNET512,
+      });
+      expect(child.status, child.stderr).to.equal(0);
+      expect(child.stderr).to.include(
+        'RC1 stays dormant: RC1 chain ID and genesis hash pins must both differ from the testnet512 pins'
+      );
+      const parsed = JSON.parse(child.stdout.trim());
+      expect(parsed.rc1).to.deep.equal([]);
+      expect(parsed.testnet512).to.deep.equal(['http://wide.example:8545']);
     });
 
     it('refuses to initialize the application with a partial rc1 pin', () => {

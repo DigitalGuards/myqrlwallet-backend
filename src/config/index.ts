@@ -297,6 +297,31 @@ export function pinnedTestnetIdentityProblem(
   return null;
 }
 
+/**
+ * Two pinned test networks never serve one chain. A pinned network whose
+ * chain ID or genesis hash equals the pin of a pinned network listed before it
+ * stays dormant, and the earlier route keeps serving the installed apps. (The
+ * plain `testnet` route may share a chain with a pinned one during a cleanup,
+ * as described at the top of this file.) Returns the problem, or null.
+ */
+export function pinnedTestnetOverlapProblem(
+  network: PinnedTestnet,
+  endpoints: Record<NetworkName, readonly string[]>,
+  identities: Record<NetworkName, RpcIdentity | null>
+): string | null {
+  const identity = identities[network];
+  if (endpoints[network].length === 0 || identity === null) return null;
+  const clash = PINNED_TESTNETS.slice(0, PINNED_TESTNETS.indexOf(network)).find((other) => {
+    const pin = identities[other];
+    return (
+      pin !== null && (pin.chainId === identity.chainId || pin.genesisHash === identity.genesisHash)
+    );
+  });
+  return clash === undefined
+    ? null
+    : `${PINNED_TESTNET_LABELS[network]} chain ID and genesis hash pins must both differ from the ${clash} pins`;
+}
+
 /** {@link pinnedTestnetIdentityProblem} for the Keccak-512 test network. */
 export function testnet512IdentityProblem(
   endpoints: Record<NetworkName, readonly string[]>,
@@ -546,11 +571,9 @@ export const CONFIG: AppConfig = {
 
 // An unpinned testnet512 or rc1 stays dormant the same way.
 for (const network of PINNED_TESTNETS) {
-  const problem = pinnedTestnetIdentityProblem(
-    network,
-    CONFIG.RPC_ENDPOINTS,
-    CONFIG.RPC_EXPECTED_IDENTITIES
-  );
+  const problem =
+    pinnedTestnetIdentityProblem(network, CONFIG.RPC_ENDPOINTS, CONFIG.RPC_EXPECTED_IDENTITIES) ??
+    pinnedTestnetOverlapProblem(network, CONFIG.RPC_ENDPOINTS, CONFIG.RPC_EXPECTED_IDENTITIES);
   if (problem !== null) {
     // Configuration initializes before the structured logger is available.
     console.error(`[config] ${PINNED_TESTNET_LABELS[network]} stays dormant: ${problem}`);
