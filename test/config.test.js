@@ -8,6 +8,8 @@ import {
   parseRpcIdentity,
   resolveListenHost,
   rpcEndpointKey,
+  pinnedTestnetIdentityProblem,
+  pinnedTestnetOverlapProblem,
   testnet512IdentityProblem,
 } from '../src/config/index.js';
 import { normalizeClientIpForLimits } from '../src/utils/client-ip.js';
@@ -329,6 +331,7 @@ describe('server configuration', () => {
       dev: { chainId: '0x11', genesisHash: `0x${'ab'.repeat(32)}` },
       testnet: { chainId: '0x13', genesisHash: `0x${'cd'.repeat(32)}` },
       testnet512: { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` },
+      rc1: null,
       mainnet: { chainId: '0x17', genesisHash: `0x${'ef'.repeat(32)}` },
     });
   });
@@ -396,12 +399,12 @@ describe('Dormant mainnet configuration', () => {
   const MAINNET_GENESIS = `0x${'ef'.repeat(32)}`;
   const testnetPin = { chainId: '0x13', genesisHash: TESTNET_GENESIS };
   const mainnetPin = { chainId: '0x17', genesisHash: MAINNET_GENESIS };
-  const none = { dev: null, testnet: null, testnet512: null, mainnet: null };
+  const none = { dev: null, testnet: null, testnet512: null, rc1: null, mainnet: null };
 
   // Every RPC endpoint and pin variable is removed from the inherited
   // environment, so each child sees exactly the variables a test names.
   const RPC_VARIABLE =
-    /^RPC_(ENDPOINTS?|EXPECTED_CHAIN_ID|EXPECTED_GENESIS_HASH)_(DEV|TESTNET|TESTNET512|MAINNET)$/;
+    /^RPC_(ENDPOINTS?|EXPECTED_CHAIN_ID|EXPECTED_GENESIS_HASH)_(DEV|TESTNET|TESTNET512|RC1|MAINNET)$/;
 
   function rpcEnv(env) {
     const inherited = Object.fromEntries(
@@ -520,11 +523,13 @@ describe('Dormant mainnet configuration', () => {
       mainnet,
       testnet = ['http://testnet.example:8545'],
       dev = [],
-      testnet512 = []
+      testnet512 = [],
+      rc1 = []
     ) => ({
       dev,
       testnet,
       testnet512,
+      rc1,
       mainnet,
     });
 
@@ -646,10 +651,11 @@ describe('Dormant mainnet configuration', () => {
 
   describe('testnet512IdentityProblem', () => {
     const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
-    const endpoints = (testnet512) => ({
+    const endpoints = (testnet512, rc1 = []) => ({
       dev: [],
       testnet: ['http://testnet.example:8545'],
       testnet512,
+      rc1,
       mainnet: [],
     });
 
@@ -692,6 +698,124 @@ describe('Dormant mainnet configuration', () => {
     });
   });
 
+  describe('pinnedTestnetIdentityProblem for rc1', () => {
+    const rc1Pin = { chainId: '0x7e7e', genesisHash: `0x${'88'.repeat(64)}` };
+    const endpoints = (rc1) => ({
+      dev: [],
+      testnet: ['http://testnet.example:8545'],
+      testnet512: ['http://wide.example:8545'],
+      rc1,
+      mainnet: [],
+    });
+
+    it('accepts a dormant rc1 with or without pins', () => {
+      expect(pinnedTestnetIdentityProblem('rc1', endpoints([]), none)).to.equal(null);
+      expect(pinnedTestnetIdentityProblem('rc1', endpoints([]), { ...none, rc1: rc1Pin })).to.equal(
+        null
+      );
+    });
+
+    it('requires both rc1 pins for rc1 endpoints, whatever the other routes carry', () => {
+      const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
+      expect(
+        pinnedTestnetIdentityProblem('rc1', endpoints(['http://rc1.example:8545']), {
+          ...none,
+          testnet512: testnet512Pin,
+        })
+      ).to.equal(
+        'RC1 RPC endpoints require RPC_EXPECTED_CHAIN_ID_RC1 and RPC_EXPECTED_GENESIS_HASH_RC1; leave the rc1 endpoint variables unset or blank to keep it dormant'
+      );
+      expect(
+        pinnedTestnetIdentityProblem('rc1', endpoints(['http://rc1.example:8545']), {
+          ...none,
+          rc1: rc1Pin,
+        })
+      ).to.equal(null);
+    });
+
+    it('refuses rc1 pins that repeat the testnet512 chain ID or genesis hash', () => {
+      const testnet512Pin = { chainId: '0x301826', genesisHash: `0x${'12'.repeat(64)}` };
+      const rc1Endpoints = endpoints(['http://rc1.example:8545']);
+      for (const pin of [
+        { ...testnet512Pin },
+        { chainId: testnet512Pin.chainId, genesisHash: rc1Pin.genesisHash },
+        { chainId: rc1Pin.chainId, genesisHash: testnet512Pin.genesisHash },
+      ]) {
+        expect(
+          pinnedTestnetOverlapProblem('rc1', rc1Endpoints, {
+            ...none,
+            testnet512: testnet512Pin,
+            rc1: pin,
+          }),
+          JSON.stringify(pin)
+        ).to.equal('RC1 chain ID and genesis hash pins must both differ from the testnet512 pins');
+        // The earlier route keeps serving.
+        expect(
+          pinnedTestnetOverlapProblem('testnet512', rc1Endpoints, {
+            ...none,
+            testnet512: testnet512Pin,
+            rc1: pin,
+          })
+        ).to.equal(null);
+      }
+      expect(
+        pinnedTestnetOverlapProblem('rc1', rc1Endpoints, {
+          ...none,
+          testnet512: testnet512Pin,
+          rc1: rc1Pin,
+        })
+      ).to.equal(null);
+      // A dormant rc1 has nothing to refuse, and the plain testnet route may
+      // share its chain during a cleanup.
+      expect(
+        pinnedTestnetOverlapProblem('rc1', endpoints([]), {
+          ...none,
+          testnet512: testnet512Pin,
+          rc1: testnet512Pin,
+        })
+      ).to.equal(null);
+      expect(
+        pinnedTestnetOverlapProblem('rc1', rc1Endpoints, { ...none, testnet: rc1Pin, rc1: rc1Pin })
+      ).to.equal(null);
+    });
+
+    it('keeps mainnet apart from the rc1 endpoints and pins too', () => {
+      const mainnetSeparation = (rc1Endpoints, identities) =>
+        assertMainnetSeparation(
+          {
+            ...endpoints(rc1Endpoints),
+            testnet512: [],
+            mainnet: ['http://mainnet.example:8545'],
+          },
+          identities
+        );
+      expect(() =>
+        mainnetSeparation(['HTTP://Mainnet.example:8545/'], {
+          ...none,
+          rc1: rc1Pin,
+          mainnet: mainnetPin,
+        })
+      ).to.throw('Mainnet RPC endpoint 1 must differ from every testnet and dev RPC endpoint');
+      for (const pin of [
+        { chainId: rc1Pin.chainId, genesisHash: MAINNET_GENESIS },
+        { chainId: mainnetPin.chainId, genesisHash: rc1Pin.genesisHash },
+      ]) {
+        expect(
+          () =>
+            mainnetSeparation(['http://rc1.example:8545'], { ...none, rc1: rc1Pin, mainnet: pin }),
+          JSON.stringify(pin)
+        ).to.throw('Mainnet chain ID and genesis hash pins must both differ from the testnet pins');
+      }
+      expect(() =>
+        mainnetSeparation(['http://rc1.example:8545'], {
+          ...none,
+          rc1: rc1Pin,
+          mainnet: mainnetPin,
+        })
+      ).not.to.throw();
+    });
+  });
+
   describe('process configuration', () => {
     it('leaves mainnet, testnet512 and dev empty and keeps the testnet default when nothing is set', () => {
       const child = loadEndpoints({});
@@ -700,6 +824,7 @@ describe('Dormant mainnet configuration', () => {
         dev: [],
         testnet: ['http://localhost:8545'],
         testnet512: [],
+        rc1: [],
         mainnet: [],
       });
     });
@@ -723,6 +848,7 @@ describe('Dormant mainnet configuration', () => {
         dev: [],
         testnet: ['http://testnet.example:8545'],
         testnet512: ['http://wide.example:8545', 'http://wide-b.example:8545'],
+        rc1: [],
         mainnet: [],
       });
     });
@@ -758,6 +884,71 @@ describe('Dormant mainnet configuration', () => {
       const child = startApp({
         RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545',
         RPC_EXPECTED_CHAIN_ID_TESTNET512: '3151910',
+      });
+      expect(child.status, child.stderr).to.equal(1);
+      expect(child.stderr).to.include('RPC expected identity requires both');
+    });
+
+    const rc1PinEnv = {
+      RPC_EXPECTED_CHAIN_ID_RC1: '32382',
+      RPC_EXPECTED_GENESIS_HASH_RC1: `0x${'88'.repeat(64)}`,
+    };
+
+    it('serves pinned rc1 endpoints next to testnet and testnet512', () => {
+      const child = loadEndpoints({
+        ...testnet512PinEnv,
+        ...rc1PinEnv,
+        RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545',
+        RPC_ENDPOINTS_RC1: ' http://rc1.example:8545 , https://rc1-b.example:8545 ',
+      });
+      expect(child.status, child.stderr).to.equal(0);
+      expect(child.stderr).not.to.include('stays dormant');
+      expect(JSON.parse(child.stdout.trim())).to.deep.equal({
+        dev: [],
+        testnet: ['http://localhost:8545'],
+        testnet512: ['http://wide.example:8545'],
+        rc1: ['http://rc1.example:8545', 'https://rc1-b.example:8545'],
+        mainnet: [],
+      });
+    });
+
+    it('keeps rc1 dormant and the rest running without both rc1 pins', () => {
+      for (const env of [
+        { RPC_ENDPOINTS_RC1: 'http://rc1.example:8545' },
+        { RPC_ENDPOINT_RC1: 'http://rc1.example:8545', ...testnet512PinEnv },
+      ]) {
+        const child = loadEndpoints(env);
+        expect(child.status, child.stderr).to.equal(0);
+        expect(child.stderr).to.include(
+          'RC1 stays dormant: RC1 RPC endpoints require RPC_EXPECTED_CHAIN_ID_RC1'
+        );
+        const parsed = JSON.parse(child.stdout.trim());
+        expect(parsed.rc1).to.deep.equal([]);
+        expect(parsed.testnet).to.deep.equal(['http://localhost:8545']);
+      }
+    });
+
+    it('keeps rc1 dormant and testnet512 serving when rc1 repeats the testnet512 pins', () => {
+      const child = loadEndpoints({
+        ...testnet512PinEnv,
+        RPC_ENDPOINTS_TESTNET512: 'http://wide.example:8545',
+        RPC_ENDPOINTS_RC1: 'http://wide.example:8545',
+        RPC_EXPECTED_CHAIN_ID_RC1: testnet512PinEnv.RPC_EXPECTED_CHAIN_ID_TESTNET512,
+        RPC_EXPECTED_GENESIS_HASH_RC1: testnet512PinEnv.RPC_EXPECTED_GENESIS_HASH_TESTNET512,
+      });
+      expect(child.status, child.stderr).to.equal(0);
+      expect(child.stderr).to.include(
+        'RC1 stays dormant: RC1 chain ID and genesis hash pins must both differ from the testnet512 pins'
+      );
+      const parsed = JSON.parse(child.stdout.trim());
+      expect(parsed.rc1).to.deep.equal([]);
+      expect(parsed.testnet512).to.deep.equal(['http://wide.example:8545']);
+    });
+
+    it('refuses to initialize the application with a partial rc1 pin', () => {
+      const child = startApp({
+        RPC_ENDPOINTS_RC1: 'http://rc1.example:8545',
+        RPC_EXPECTED_CHAIN_ID_RC1: '32382',
       });
       expect(child.status, child.stderr).to.equal(1);
       expect(child.stderr).to.include('RPC expected identity requires both');
@@ -950,6 +1141,47 @@ describe('Dormant mainnet configuration', () => {
       });
       expect(child.status, child.stderr).to.equal(0);
       expect(JSON.parse(child.stdout.trim()).testnet512).to.equal('https://explorer512.example');
+    });
+
+    const rc1RouteEnv = {
+      RPC_EXPECTED_CHAIN_ID_RC1: '32382',
+      RPC_EXPECTED_GENESIS_HASH_RC1: `0x${'88'.repeat(64)}`,
+      RPC_ENDPOINTS_RC1: 'http://rc1-node.example:8545',
+    };
+
+    it('keeps rc1 history off without its pinned route or with a shared origin', () => {
+      for (const env of [
+        { TX_HISTORY_ORIGIN_RC1: 'https://explorer-rc1.example' },
+        {
+          RPC_ENDPOINTS_RC1: 'http://rc1-node.example:8545',
+          TX_HISTORY_ORIGIN_RC1: 'https://explorer-rc1.example',
+        },
+        { ...rc1RouteEnv, TX_HISTORY_ORIGIN_RC1: 'https://shorscan.com' },
+        {
+          ...rc1RouteEnv,
+          ...testnet512RouteEnv,
+          TX_HISTORY_ORIGIN_TESTNET: 'https://explorer-v3.example',
+          TX_HISTORY_ORIGIN_TESTNET512: 'https://explorer-rc1.example',
+          TX_HISTORY_ORIGIN_RC1: 'https://explorer-rc1.example',
+        },
+      ]) {
+        const child = loadHistory(env);
+        expect(child.status, `${JSON.stringify(env)} ${child.stderr}`).to.equal(0);
+        expect(JSON.parse(child.stdout.trim()).rc1, JSON.stringify(env)).to.equal(null);
+        expect(child.stderr).to.include('RC1 transaction history stays off');
+      }
+    });
+
+    it('serves rc1 history from its own origin once its route is pinned', () => {
+      const child = loadHistory({
+        ...rc1RouteEnv,
+        TX_HISTORY_ORIGIN_TESTNET: 'https://explorer-v3.example',
+        TX_HISTORY_ORIGIN_RC1: 'https://shorscan.com',
+      });
+      expect(child.status, child.stderr).to.equal(0);
+      const origins = JSON.parse(child.stdout.trim());
+      expect(origins.rc1).to.equal('https://shorscan.com');
+      expect(origins.testnet512).to.equal(null);
     });
 
     it('serves mainnet history from its own origin once mainnet is pinned', () => {

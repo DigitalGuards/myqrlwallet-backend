@@ -102,6 +102,22 @@ same chain), move the clients back to `/api/qrl-rpc/testnet`, and unset the
 `TESTNET512` variables and drop it from `RPC_REQUIRED_NETWORKS` once no client
 calls `/api/qrl-rpc/testnet512`.
 
+### QRL v2.0 RC1 Testnet: `rc1`
+
+The QRL Foundation's QRL v2.0 RC1 Testnet, chain 32382, is served at
+`/api/qrl-rpc/rc1` beside both routes above while the installed apps still use
+them. It is dormant until configured, and its endpoints need both identity pins
+(without them it stays dormant and startup logs why). Its history needs an
+explorer origin no other route uses:
+
+```env
+RPC_ENDPOINTS_RC1=<node-url>[,<failover-url>]
+RPC_EXPECTED_CHAIN_ID_RC1=32382
+RPC_EXPECTED_GENESIS_HASH_RC1=<0x-prefixed-64-byte-genesis-hash>
+TX_HISTORY_ORIGIN_RC1=<https-origin-of-an-rc1-explorer>
+RPC_REQUIRED_NETWORKS=testnet,testnet512,rc1
+```
+
 ### Development
 
 ```bash
@@ -117,7 +133,7 @@ npm run lint       # eslint (strict-type-checked)
 
 | Method | Endpoint                | Description                                                                                   |
 | ------ | ----------------------- | --------------------------------------------------------------------------------------------- |
-| POST   | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, testnet512, mainnet)                                  |
+| POST   | `/api/qrl-rpc/:network` | Proxy RPC calls (network: dev, testnet, testnet512, rc1, mainnet)                             |
 | GET    | `/api/qrl-rpc/:network` | Usage, allowed methods, `configured` and `ready` for that network; 404 for an unknown network |
 | POST   | `/api/tx-history`       | Get transaction history for address                                                           |
 | GET    | `/api/ipfs/:cid[/path]` | Fetch IPFS content through ordered gateways                                                   |
