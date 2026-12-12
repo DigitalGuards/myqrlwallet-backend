@@ -17,12 +17,33 @@ dotenv.config({ quiet: true });
  * at this network, move the clients back to `/testnet`, and unset the
  * `TESTNET512` keys once no client calls `/testnet512` (the route then answers
  * 503). The name itself goes with the code cleanup after that.
+ *
+ * `rc1` is the QRL Foundation's QRL v2.0 RC1 Testnet, chain 32382, served at
+ * `/api/qrl-rpc/rc1` beside both of the above while the installed apps still
+ * use them. Like `testnet512` it stays dormant until its endpoints and both
+ * identity pins are configured (`RPC_ENDPOINTS_RC1`, `RPC_EXPECTED_CHAIN_ID_RC1`,
+ * `RPC_EXPECTED_GENESIS_HASH_RC1`).
  */
-export type NetworkName = 'dev' | 'testnet' | 'testnet512' | 'mainnet';
+export type NetworkName = 'dev' | 'testnet' | 'testnet512' | 'rc1' | 'mainnet';
 
 export function isNetworkName(value: string): value is NetworkName {
-  return value === 'dev' || value === 'testnet' || value === 'testnet512' || value === 'mainnet';
+  return (
+    value === 'dev' ||
+    value === 'testnet' ||
+    value === 'testnet512' ||
+    value === 'rc1' ||
+    value === 'mainnet'
+  );
 }
+
+/** Test networks that run beside another test network, so each route must be
+ * bound to its own chain by both identity pins. */
+export type PinnedTestnet = 'testnet512' | 'rc1';
+export const PINNED_TESTNETS: readonly PinnedTestnet[] = ['testnet512', 'rc1'];
+const PINNED_TESTNET_LABELS: Record<PinnedTestnet, string> = {
+  testnet512: 'Testnet512',
+  rc1: 'RC1',
+};
 
 /**
  * Resolve the configured RPC endpoint list for a given network. Prefers the
@@ -233,7 +254,9 @@ export function mainnetSeparationProblem(
   }
 
   const otherKeys = new Set(
-    [...endpoints.testnet, ...endpoints.testnet512, ...endpoints.dev].map(rpcEndpointKey)
+    [...endpoints.testnet, ...endpoints.testnet512, ...endpoints.rc1, ...endpoints.dev].map(
+      rpcEndpointKey
+    )
   );
   const overlap = endpoints.mainnet.findIndex((endpoint) =>
     otherKeys.has(rpcEndpointKey(endpoint))
@@ -244,7 +267,7 @@ export function mainnetSeparationProblem(
 
   if (
     mainnetIdentity !== null &&
-    [identities.testnet, identities.testnet512].some(
+    [identities.testnet, identities.testnet512, identities.rc1].some(
       (testnetIdentity) =>
         testnetIdentity !== null &&
         (mainnetIdentity.chainId === testnetIdentity.chainId ||
@@ -257,19 +280,54 @@ export function mainnetSeparationProblem(
 }
 
 /**
- * The Keccak-512 test network runs beside the previous test network, so a
- * route that is not bound to its chain could serve the wrong one without any
- * error. Its endpoints therefore need both identity pins, as mainnet does.
+ * A pinned test network runs beside another test network, so a route that is
+ * not bound to its chain could serve the wrong one without any error. Its
+ * endpoints therefore need both identity pins, as mainnet does.
  * Returns the problem, or null.
  */
+export function pinnedTestnetIdentityProblem(
+  network: PinnedTestnet,
+  endpoints: Record<NetworkName, readonly string[]>,
+  identities: Record<NetworkName, RpcIdentity | null>
+): string | null {
+  if (endpoints[network].length > 0 && identities[network] === null) {
+    const key = network.toUpperCase();
+    return `${PINNED_TESTNET_LABELS[network]} RPC endpoints require RPC_EXPECTED_CHAIN_ID_${key} and RPC_EXPECTED_GENESIS_HASH_${key}; leave the ${network} endpoint variables unset or blank to keep it dormant`;
+  }
+  return null;
+}
+
+/**
+ * Two pinned test networks never serve one chain. A pinned network whose
+ * chain ID or genesis hash equals the pin of a pinned network listed before it
+ * stays dormant, and the earlier route keeps serving the installed apps. (The
+ * plain `testnet` route may share a chain with a pinned one during a cleanup,
+ * as described at the top of this file.) Returns the problem, or null.
+ */
+export function pinnedTestnetOverlapProblem(
+  network: PinnedTestnet,
+  endpoints: Record<NetworkName, readonly string[]>,
+  identities: Record<NetworkName, RpcIdentity | null>
+): string | null {
+  const identity = identities[network];
+  if (endpoints[network].length === 0 || identity === null) return null;
+  const clash = PINNED_TESTNETS.slice(0, PINNED_TESTNETS.indexOf(network)).find((other) => {
+    const pin = identities[other];
+    return (
+      pin !== null && (pin.chainId === identity.chainId || pin.genesisHash === identity.genesisHash)
+    );
+  });
+  return clash === undefined
+    ? null
+    : `${PINNED_TESTNET_LABELS[network]} chain ID and genesis hash pins must both differ from the ${clash} pins`;
+}
+
+/** {@link pinnedTestnetIdentityProblem} for the Keccak-512 test network. */
 export function testnet512IdentityProblem(
   endpoints: Record<NetworkName, readonly string[]>,
   identities: Record<NetworkName, RpcIdentity | null>
 ): string | null {
-  if (endpoints.testnet512.length > 0 && identities.testnet512 === null) {
-    return 'Testnet512 RPC endpoints require RPC_EXPECTED_CHAIN_ID_TESTNET512 and RPC_EXPECTED_GENESIS_HASH_TESTNET512; leave the testnet512 endpoint variables unset or blank to keep it dormant';
-  }
-  return null;
+  return pinnedTestnetIdentityProblem('testnet512', endpoints, identities);
 }
 
 /** Throwing form of {@link mainnetSeparationProblem}. */
@@ -410,15 +468,17 @@ export const CONFIG: AppConfig = {
     .filter((origin) => origin.length > 0),
 
   RPC_ENDPOINTS: {
-    // Dev, testnet512 and mainnet stay dormant until configured. No shipped
-    // client calls the dev network, and an unset mainnet or testnet512 must
-    // never reach a local node that serves some other chain under its name.
+    // Dev, testnet512, rc1 and mainnet stay dormant until configured. No
+    // shipped client calls the dev network, and an unset mainnet, testnet512
+    // or rc1 must never reach a local node that serves some other chain
+    // under its name.
     dev: parseDormantEndpointList(process.env.RPC_ENDPOINTS_DEV, process.env.RPC_ENDPOINT_DEV),
     testnet: parseEndpointList('TESTNET', ['http://localhost:8545']),
     testnet512: parseDormantEndpointList(
       process.env.RPC_ENDPOINTS_TESTNET512,
       process.env.RPC_ENDPOINT_TESTNET512
     ),
+    rc1: parseDormantEndpointList(process.env.RPC_ENDPOINTS_RC1, process.env.RPC_ENDPOINT_RC1),
     mainnet: parseDormantEndpointList(
       process.env.RPC_ENDPOINTS_MAINNET,
       process.env.RPC_ENDPOINT_MAINNET
@@ -438,6 +498,10 @@ export const CONFIG: AppConfig = {
       process.env.RPC_EXPECTED_CHAIN_ID_TESTNET512,
       process.env.RPC_EXPECTED_GENESIS_HASH_TESTNET512
     ),
+    rc1: parseRpcIdentity(
+      process.env.RPC_EXPECTED_CHAIN_ID_RC1,
+      process.env.RPC_EXPECTED_GENESIS_HASH_RC1
+    ),
     mainnet: parseRpcIdentity(
       process.env.RPC_EXPECTED_CHAIN_ID_MAINNET,
       process.env.RPC_EXPECTED_GENESIS_HASH_MAINNET
@@ -448,6 +512,7 @@ export const CONFIG: AppConfig = {
     dev: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_DEV, null),
     testnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET, 'https://shorscan.com'),
     testnet512: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_TESTNET512, null),
+    rc1: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_RC1, null),
     mainnet: parseHistoryOrigin(process.env.TX_HISTORY_ORIGIN_MAINNET, null),
   },
 
@@ -504,30 +569,38 @@ export const CONFIG: AppConfig = {
   IPFS_MAX_INFLIGHT_BYTES: parsePositiveInt(process.env.IPFS_MAX_INFLIGHT_BYTES, 40 * 1024 * 1024),
 };
 
-// An unpinned testnet512 stays dormant the same way.
-const testnet512Problem = testnet512IdentityProblem(
-  CONFIG.RPC_ENDPOINTS,
-  CONFIG.RPC_EXPECTED_IDENTITIES
-);
-if (testnet512Problem !== null) {
-  // Configuration initializes before the structured logger is available.
-  console.error(`[config] Testnet512 stays dormant: ${testnet512Problem}`);
-  CONFIG.RPC_ENDPOINTS.testnet512 = [];
+// An unpinned testnet512 or rc1 stays dormant the same way.
+for (const network of PINNED_TESTNETS) {
+  const problem =
+    pinnedTestnetIdentityProblem(network, CONFIG.RPC_ENDPOINTS, CONFIG.RPC_EXPECTED_IDENTITIES) ??
+    pinnedTestnetOverlapProblem(network, CONFIG.RPC_ENDPOINTS, CONFIG.RPC_EXPECTED_IDENTITIES);
+  if (problem !== null) {
+    // Configuration initializes before the structured logger is available.
+    console.error(`[config] ${PINNED_TESTNET_LABELS[network]} stays dormant: ${problem}`);
+    CONFIG.RPC_ENDPOINTS[network] = [];
+  }
 }
-// Testnet512 history needs a live, pinned testnet512 route and an explorer of
-// its own: an origin shared with another network answers for that chain.
-const testnet512History = CONFIG.TX_HISTORY_ORIGINS.testnet512;
-if (
-  testnet512History !== null &&
-  (CONFIG.RPC_ENDPOINTS.testnet512.length === 0 ||
-    CONFIG.RPC_EXPECTED_IDENTITIES.testnet512 === null ||
-    testnet512History === CONFIG.TX_HISTORY_ORIGINS.testnet ||
-    testnet512History === CONFIG.TX_HISTORY_ORIGINS.dev)
-) {
-  console.error(
-    '[config] Testnet512 transaction history stays off: it needs pinned testnet512 RPC endpoints and an origin of its own'
+// Pinned test network history needs a live, pinned route and an explorer of
+// its own: an origin shared with another network answers for that chain. The
+// comparison uses the configured origins, so two pinned networks that name
+// the same origin both stay off whatever order they are checked in.
+const configuredHistoryOrigins = { ...CONFIG.TX_HISTORY_ORIGINS };
+for (const network of PINNED_TESTNETS) {
+  const history = configuredHistoryOrigins[network];
+  const shared = (['dev', 'testnet', ...PINNED_TESTNETS] as const).some(
+    (other) => other !== network && configuredHistoryOrigins[other] === history
   );
-  CONFIG.TX_HISTORY_ORIGINS.testnet512 = null;
+  if (
+    history !== null &&
+    (CONFIG.RPC_ENDPOINTS[network].length === 0 ||
+      CONFIG.RPC_EXPECTED_IDENTITIES[network] === null ||
+      shared)
+  ) {
+    console.error(
+      `[config] ${PINNED_TESTNET_LABELS[network]} transaction history stays off: it needs pinned ${network} RPC endpoints and an origin of its own`
+    );
+    CONFIG.TX_HISTORY_ORIGINS[network] = null;
+  }
 }
 
 // An unpinned or overlapping mainnet stays dormant: the rest of the backend
@@ -550,6 +623,7 @@ if (
     CONFIG.RPC_EXPECTED_IDENTITIES.mainnet === null ||
     mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.testnet ||
     mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.testnet512 ||
+    mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.rc1 ||
     mainnetHistory === CONFIG.TX_HISTORY_ORIGINS.dev)
 ) {
   console.error(
