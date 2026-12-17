@@ -10,7 +10,7 @@
     "express": {
       "qs": "^6.16.0"
     },
-    "ws": "^8.23.1"
+    "ws": "^8.23.2"
   },
   "scripts": {
     "start": "node server.js",
