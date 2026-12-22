@@ -118,6 +118,15 @@ TX_HISTORY_ORIGIN_RC1=<https-origin-of-an-rc1-explorer>
 RPC_REQUIRED_NETWORKS=testnet,testnet512,rc1
 ```
 
+### Suggested tip cap
+
+`RPC_MAX_SUGGESTED_TIP_<NETWORK>` (planck, unset by default) is the highest
+`qrl_maxPriorityFeePerGas` answer the proxy passes on for that network. A node
+derives its suggestion from recent blocks, so on a quiet network a few high tips
+can raise it well above what inclusion needs. The proxy only ever lowers the
+number; errors and unrecognised answers pass through unchanged. Example for
+10 Gplanck: `RPC_MAX_SUGGESTED_TIP_RC1=10000000000`.
+
 ### Development
 
 ```bash

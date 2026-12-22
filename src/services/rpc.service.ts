@@ -2,7 +2,9 @@ import { CONFIG, isNetworkName } from '../config/index.js';
 import { cache } from '../utils/cache.js';
 import { HttpError, isRecord, toError } from '../utils/guards.js';
 import { BoundedJsonError, readBoundedJsonResponse } from '../utils/bounded-json.js';
+import { logger } from '../utils/logger.js';
 import { healthMonitor } from './rpc/healthMonitor.js';
+import { capSuggestedTip } from './rpc/tip-cap.js';
 
 /**
  * RPC methods whose result is invariant for a given network and therefore safe
@@ -41,6 +43,21 @@ export function normalizeRpcId(raw: unknown): RpcId {
   if (typeof raw === 'string' && raw.length <= 256) return raw;
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
   return null;
+}
+
+/** Wallets ask for the tip on every fee quote, so a capped one is logged at most this often. */
+const TIP_CAP_LOG_INTERVAL_MS = 10 * 60 * 1000;
+const tipCapLoggedAt = new Map<string, number>();
+
+function logCappedTip(network: string, suggested: bigint, cap: bigint | null): void {
+  const now = Date.now();
+  const last = tipCapLoggedAt.get(network);
+  if (last !== undefined && now - last < TIP_CAP_LOG_INTERVAL_MS) return;
+  tipCapLoggedAt.set(network, now);
+  logger.warn(
+    { network, suggested: suggested.toString(), cap: cap?.toString() },
+    '[rpc] suggested tip above the configured cap, passing on the cap'
+  );
 }
 
 let activeRpcCalls = 0;
@@ -235,6 +252,12 @@ class RPCService {
 
     if (isCacheable && isRecord(result) && result.error === undefined && 'result' in result) {
       cache.set(cacheKey, result.result);
+    }
+    if (method === 'qrl_maxPriorityFeePerGas') {
+      const cap = CONFIG.RPC_MAX_SUGGESTED_TIP[network];
+      const { response, cappedFrom } = capSuggestedTip(result, cap);
+      if (cappedFrom !== null) logCappedTip(network, cappedFrom, cap);
+      return response;
     }
     return result;
   }
