@@ -361,6 +361,8 @@ export interface AppConfig {
   ALLOWED_ORIGINS: string[];
   RPC_ENDPOINTS: Record<NetworkName, string[]>;
   RPC_EXPECTED_IDENTITIES: Record<NetworkName, RpcIdentity | null>;
+  /** Highest tip suggestion passed on per network, in planck. Null passes it on unchanged. */
+  RPC_MAX_SUGGESTED_TIP: Record<NetworkName, bigint | null>;
   TX_HISTORY_ORIGINS: Record<NetworkName, string | null>;
   RPC_REQUIRED_NETWORKS: NetworkName[];
   RPC_HEALTH: RpcHealthConfig;
@@ -386,6 +388,25 @@ export function resolveListenHost(value: string | undefined): string {
   const host = value?.trim();
   if (host === undefined || host.length === 0) return '127.0.0.1';
   return host;
+}
+
+/** Block producers on default settings skip a lower tip, so no cap may go below it. */
+const MIN_SUGGESTED_TIP_CAP = 1_000_000_000n;
+
+/**
+ * Parse an optional cap on the suggested tip, in planck. Unset or blank means
+ * no cap. Anything else must be a decimal integer of at least 1 Gplanck: a
+ * mistyped cap stops startup, because a missing or tiny one is hard to notice.
+ */
+export function parseSuggestedTipCap(value: string | undefined): bigint | null {
+  const input = value?.trim() ?? '';
+  if (input.length === 0) return null;
+  if (!/^[1-9][0-9]{0,30}$/.test(input) || BigInt(input) < MIN_SUGGESTED_TIP_CAP) {
+    throw new Error(
+      'RPC_MAX_SUGGESTED_TIP_<NETWORK> must be a whole number of planck, at least 1000000000'
+    );
+  }
+  return BigInt(input);
 }
 
 /** History destinations are configured by the server and contain only an origin. */
@@ -506,6 +527,14 @@ export const CONFIG: AppConfig = {
       process.env.RPC_EXPECTED_CHAIN_ID_MAINNET,
       process.env.RPC_EXPECTED_GENESIS_HASH_MAINNET
     ),
+  },
+
+  RPC_MAX_SUGGESTED_TIP: {
+    dev: parseSuggestedTipCap(process.env.RPC_MAX_SUGGESTED_TIP_DEV),
+    testnet: parseSuggestedTipCap(process.env.RPC_MAX_SUGGESTED_TIP_TESTNET),
+    testnet512: parseSuggestedTipCap(process.env.RPC_MAX_SUGGESTED_TIP_TESTNET512),
+    rc1: parseSuggestedTipCap(process.env.RPC_MAX_SUGGESTED_TIP_RC1),
+    mainnet: parseSuggestedTipCap(process.env.RPC_MAX_SUGGESTED_TIP_MAINNET),
   },
 
   TX_HISTORY_ORIGINS: {
