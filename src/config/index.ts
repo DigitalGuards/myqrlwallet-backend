@@ -390,16 +390,21 @@ export function resolveListenHost(value: string | undefined): string {
   return host;
 }
 
+/** Block producers on default settings skip a lower tip, so no cap may go below it. */
+const MIN_SUGGESTED_TIP_CAP = 1_000_000_000n;
+
 /**
  * Parse an optional cap on the suggested tip, in planck. Unset or blank means
- * no cap. Anything else must be a positive decimal integer: a mistyped cap
- * stops startup, because a silently missing one is hard to notice.
+ * no cap. Anything else must be a decimal integer of at least 1 Gplanck: a
+ * mistyped cap stops startup, because a missing or tiny one is hard to notice.
  */
 export function parseSuggestedTipCap(value: string | undefined): bigint | null {
   const input = value?.trim() ?? '';
   if (input.length === 0) return null;
-  if (!/^[1-9][0-9]{0,30}$/.test(input)) {
-    throw new Error('RPC_MAX_SUGGESTED_TIP_<NETWORK> must be a positive whole number of planck');
+  if (!/^[1-9][0-9]{0,30}$/.test(input) || BigInt(input) < MIN_SUGGESTED_TIP_CAP) {
+    throw new Error(
+      'RPC_MAX_SUGGESTED_TIP_<NETWORK> must be a whole number of planck, at least 1000000000'
+    );
   }
   return BigInt(input);
 }
