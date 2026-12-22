@@ -6,6 +6,7 @@ import {
   parseHistoryOrigin,
   parseIpfsGateways,
   parseRpcIdentity,
+  parseSuggestedTipCap,
   resolveListenHost,
   rpcEndpointKey,
   pinnedTestnetIdentityProblem,
@@ -238,6 +239,23 @@ describe('IPFS gateway configuration', () => {
       expect(child.stderr).not.to.include('private-token');
     }
   });
+});
+
+describe('suggested tip cap configuration', () => {
+  it('has no cap when unset or blank', () => {
+    expect(parseSuggestedTipCap(undefined)).to.equal(null);
+    expect(parseSuggestedTipCap('  ')).to.equal(null);
+  });
+
+  it('reads a positive whole number of planck', () => {
+    expect(parseSuggestedTipCap(' 10000000000 ')).to.equal(10_000_000_000n);
+  });
+
+  for (const value of ['0', '-1', '1.5', '1e10', '0x10', '10 gwei', '010']) {
+    it(`refuses ${JSON.stringify(value)}`, () => {
+      expect(() => parseSuggestedTipCap(value)).to.throw('positive whole number of planck');
+    });
+  }
 });
 
 describe('server configuration', () => {
