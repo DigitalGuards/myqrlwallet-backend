@@ -27,8 +27,13 @@ export function isAllowedOrigin(origin: string | undefined): boolean {
   );
 }
 
-/** Response headers the rate limiters send that a page may need to read. */
-const EXPOSED_RATE_LIMIT_HEADERS = [
+/**
+ * Response headers a page may need to read: the server's clock, so that a page
+ * can tell how old a block is on a device whose own clock is wrong, and what
+ * the rate limiters send.
+ */
+const EXPOSED_HEADERS = [
+  'Date',
   'Retry-After',
   'RateLimit-Limit',
   'RateLimit-Remaining',
@@ -51,7 +56,7 @@ export const exposeCorsOnEarlyAnswers = (req: Request, res: Response, next: Next
   const origin = req.headers.origin;
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Expose-Headers', EXPOSED_RATE_LIMIT_HEADERS.join(', '));
+    res.setHeader('Access-Control-Expose-Headers', EXPOSED_HEADERS.join(', '));
   }
   next();
 };

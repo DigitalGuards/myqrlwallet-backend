@@ -55,6 +55,8 @@ describe('RPC early answers and CORS', () => {
     ).to.have.length(1);
     expect(res.headers['access-control-expose-headers']).to.include('Retry-After');
     expect(res.headers['access-control-expose-headers']).to.include('RateLimit-Reset');
+    expect(res.headers['access-control-expose-headers'].split(', ')).to.include('Date');
+    expect(Date.parse(res.headers.date)).to.be.a('number').and.not.NaN;
   };
   const expectVaryOrigin = (res) => {
     expect(
